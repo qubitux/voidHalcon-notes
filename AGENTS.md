@@ -47,3 +47,22 @@
 - **修改文件前**：阅读目标文件的上下文与已有格式风格。
 - **生成内容时**：自动自检行内修饰符（`*`、`~`、`=`、`/`）两侧是否已经留有半角空格。
 - **修改文件后**：确保未破坏文件原有的链接格式 `[[url][label]]`、表格对齐以及块级标签结构。
+
+---
+
+## 4. 目录组织规范（语言 → 领域 → 知识点）
+
+```text
+<仓库根>/
+├── en/<领域>/<知识点>.org      # 英文笔记，#+hugo_section: en/<领域>
+├── zh/<领域>/<知识点>.org      # 中文笔记，#+hugo_section: zh-cn/<领域>
+├── <语言>/<领域>/images/       # 该领域笔记用到的图片，org 内用 [[file:images/xxx.png]] 引用
+└── _archive/                   # 已淘汰、仅保留备查的文件
+```
+
+- 第一级是语言：目录名 `en` 或 `zh`。Hugo 里中文的语言代码是 `zh-cn`，所以只在 `#+hugo_section:` 里把 `zh` 写成 `zh-cn`。
+- 第二级是领域：小写 ASCII、下划线分隔，如 `operating_system`、`linux_kernel`、`freebsd`、`net`、`compiler`、`godot`、`programming_language`、`data_struct`、`algorithm`、`computer_architecture`、`discrete_math`、`cs`、`linux_coffee`。中英文使用同一个领域名。
+- 第三级是知识点：一个文件一个知识点，如 `jail.org`；同一知识点的中英文文件 **文件名相同**。
+- `#+hugo_section:` 必须与文件所在目录一致，导出后落在博客仓库的 `content/<语言>/<领域>/` 下。
+- 新笔记的文件头使用 `~/.emacs.d/snippets/org-mode/hugo-template.org` 模板；其中 `hugo_tags` 、 `hugo_categories` 、 `hugo_section` 、 `date` 、 `title` 由 Agent 填写， `hugo_categories` 取领域的显示名（每篇只写一个）。
+- 详细约定见 Agent 技能 `source-code-scholar` 的 `references/notes-format.md` 。

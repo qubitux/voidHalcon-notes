@@ -1,0 +1,11 @@
+# Obsidian 本地配置（原 CPP/.gitignore）
+.obsidian/
+# 主题与模板目录（原 CPP/.gitignore）
+themes/
+templates/
+# Org 导出 LaTeX 公式时生成的临时图片目录（原 Cs/.gitignore 的 os/ltximg/，现覆盖所有领域）
+**/ltximg/
+images/
+*.png
+*.jpg
+*.jpeg
