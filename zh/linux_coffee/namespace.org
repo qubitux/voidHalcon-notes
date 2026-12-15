@@ -1,0 +1,436 @@
+#+title: Linux Namespace 全景深潜：从内核源码到 systemd 与容器隔离
+#+author: Hongbin Qu
+#+date: <2026-12-15 Tue>
+#+hugo_section: zh-cn/linux_coffee
+#+hugo_tags: "linux" "namespace" "kernel" "systemd" "container"
+#+hugo_categories: "linux coffee"
+#+hugo_custom_front_matter: :logs ""
+#+hugo_custom_front_matter: :logs_descripe ""
+
+
+* Linux Namespace（命名空间）
+
+在 [[file:cgroup.org][cgroup]] 那篇笔记里我们聊过一个比喻：如果 ~cgroup~ 是套在进程身上的“物理围栏与电表”（管 *能用多少资源* ），那么 *Linux Namespace* （命名空间）就是给进程戴上的“VR 眼镜”（管 *能看见什么世界* ）。
+
+它的核心魔法非常纯粹： *把原本全系统唯一的全局内核资源（挂载点、主机名、PID 编号、网络协议栈、用户 ID 等），按进程组虚拟成多份彼此独立的“私有视图”* 。戴上这副眼镜的进程，会深信自己就是整台机器里唯一的 PID 1，独享整套网卡、文件系统与 ~root~ 权限——而这一切都共享同一个 Linux 内核，不需要模拟任何硬件，也没有第二份操作系统的启动开销。
+
+** 一、诞生背景是什么？
+
+Linux Namespace 并非一蹴而就的“宏大蓝图”，而是跨越近二十年、由社区多位内核黑客一块块拼出来的积木：
+
+1. *思想源头（1990s–2000s）* ：早期 Unix 只有单一全局命名空间，后来贝尔实验室的 *Plan 9* 提出了极具前瞻性的 *Per-Process Namespaces* （每个进程可拥有专属文件系统视图）；与此同时，FreeBSD 在 2000 年推出 *Jail* 、Solaris 在 2004 年推出 *Zones* ，证明了“操作系统级轻量虚拟化”在服务器托管与安全隔离中的巨大价值。
+2. *第一块拼图：Mount Namespace（2002 年，Linux 2.4.19）* ：内核大牛 *Al Viro* 率先引入了挂载命名空间。当时没人料到未来还会有七种其他命名空间，所以它的系统调用标志位直接起名叫 ~CLONE_NEWNS~ （而不是 ~CLONE_NEWMNT~ ）——这个历史命名沿用至今。
+3. *框架成形与核心补齐（2006–2008）* ：
+   - *Linux 2.6.19（2006）* ：Eric W. Biederman 等人引入了统一的 ~struct nsproxy~ 抽象以及 *UTS* 、 *IPC* 命名空间，同年合入 ~unshare(2)~ 系统调用。
+   - *Linux 2.6.24（2008）* ： *PID* 与 *Network* 命名空间正式落地（恰好与 ~cgroup v1~ 同一个内核版本！），LXC（Linux Containers）与后来的 Docker 所需的容器最小拼图宣告齐备。
+4. *安全与云原生演进（2013–2020）* ：
+   - *Linux 3.8（2013）* ： *User Namespace* 走向实用，普通用户首次能以非 ~root~ 身份在隔离空间里充当“假 root”，开启了 *Rootless 容器* 时代。
+   - *Linux 4.6（2016）* ： *Cgroup Namespace* 合入，彻底隐藏容器视角下的宿主机 cgroup 路径。
+   - *Linux 5.6（2020）* ： *Time Namespace* 合入，解决了容器跨物理机热迁移（CRIU）后系统运行时间跳变的痛点。
+
+#+begin_tip
+很多人好奇为什么挂载命名空间的常量是 ~CLONE_NEWNS~ 而不是 ~CLONE_NEWMNT~ ——原因就在于它是 2002 年 Linux 内核里的“独生子”，当时大家以为全内核只会需要文件系统这一种 Namespace。直到四年后 UTS 和 IPC 加入，大家才发现名字起太大了，但为了遵守 Linux “绝不破坏用户态 ABI” 的铁律， ~CLONE_NEWNS~ 就作为一段可爱的历史化石保留到了今天。
+#+end_tip
+
+** 二、Linux Namespace 解决了什么问题？
+
+在 Namespace 成熟之前，Linux 只有一张“全局大桌”，所有进程同吃一锅饭，带来了五个棘手的工程与安全问题：
+
+| 历史痛点 | 传统 Linux 的局限 | ~Namespace~ 的解法 |
+|----------+-------------------+--------------------|
+| ~chroot~ *隔离脆弱且单一* | ~chroot~ 只改了根目录视图（甚至很容易通过目录描述符逃逸），进程、网络、挂载表依然裸奔 | 通过 ~mnt~ + ~pivot_root~ + ~pid~ + ~net~ + ~user~ 构建多维度内核级强隔离 |
+| *端口与全局资源冲突* | 同一台机器部署两个都监听 80 端口或共用相同 ~/tmp~ / 共享内存 Key 的应用必然冲突 | 每个应用拥有独立的网络栈、挂载视图与 IPC 空间，各自绑定 80 端口互不干扰 |
+| *进程视图泄露与误操作* | 任意服务都能看见宿主机全部进程，难以构建独立的应用级 PID 1 监管树 | ~pid~ Namespace 让每个隔离环境拥有独立编号体系与专属 PID 1 |
+| *特权边界非黑即白* | 传统 ~root~ 一旦被攻破整机沦陷，而普通用户又无法挂载文件系统或配置虚拟网卡 | ~user~ Namespace 实现“内部满权 root、宿主机普通用户”的最小权限边界 |
+| *传统虚拟机过于沉重* | KVM / Xen 需要运行完整 Guest OS 内核，内存占用高、冷启动需数十秒 | 共享同一个宿主机内核，仅隔离视图，毫秒级启动、几乎零虚拟化性能损耗 |
+
+** 三、它由什么语言开发？
+
+与 ~cgroup~ 一样，Namespace 是 *Linux 内核的原生基础设施* ：
+
+- *核心实现：100% 使用 C 语言（GNU C / Linux Kernel C）编写* ，直接融入 VFS 文件系统、进程调度、网络协议栈、IPC、用户凭证（ ~cred~ ）与时钟管理等核心子系统。
+- *对外接口* ：零外部运行时依赖，直接通过 Linux 系统调用（ ~clone~ / ~clone3~ / ~unshare~ / ~setns~ / ~ioctl~ ）以及伪文件系统（ ~/proc/<pid>/ns/*~ 与 ~nsfs~ ）向用户态暴露能力。
+- *配套用户态工具* ：日常运维最常用的 ~unshare~ 、 ~nsenter~ 、 ~lsns~ （属于 ~util-linux~ ）以及 ~ip netns~ （属于 ~iproute2~ ）同样全部使用 *C 语言* 编写；内核回归测试位于 ~/tools/testing/selftests/namespaces/~ 。
+- *开源协议* ：遵循 Linux 内核 *GPL-2.0* 协议。
+
+** 四、支持什么特性（全景梳理 + 简明示例）
+
+Linux 目前共定义了 *8 种* 官方 Namespace 类型，并围绕它们构建了一套完整的系统调用、生命周期持久化、权限映射与审计机制。下面逐一展开并给出可直接上手体验的简明示例。
+
+*** （一）Linux 全部 8 种 Namespace 类型
+
+**** 1. Mount Namespace（ ~mnt~ / ~CLONE_NEWNS~ ，Linux 2.4.19）
+隔离进程所看到的文件系统挂载点列表。新空间内的 ~mount~ / ~umount~ 操作不会影响宿主机（配合私有传播属性），是容器独立根文件系统（RootFS）的根基。
+
+#+begin_src bash
+# 创建独立挂载命名空间，在其中挂载一个仅内部可见的 tmpfs（宿主机 /mnt 完全不受影响）
+sudo unshare --mount --propagation private bash -c '
+  mount -t tmpfs tmpfs /mnt
+  touch /mnt/inside-only.txt
+  ls -l /mnt
+'
+ls -l /mnt   # 宿主机上看不到 inside-only.txt
+#+end_src
+
+**** 2. UTS Namespace（ ~uts~ / ~CLONE_NEWUTS~ ，Linux 2.6.19）
+UTS（UNIX Time-Sharing System）命名空间用于隔离主机名（ ~hostname~ ）与 NIS 域名（ ~domainname~ ），让每个容器在网络与日志中拥有独立标识。
+
+#+begin_src bash
+sudo unshare --uts bash -c '
+  hostname coffee-box
+  hostname
+'
+hostname     # 宿主机原本的主机名丝毫未变
+#+end_src
+
+**** 3. IPC Namespace（ ~ipc~ / ~CLONE_NEWIPC~ ，Linux 2.6.19）
+隔离 System V IPC 对象（共享内存、信号量、消息队列）以及 POSIX 消息队列，防止不同容器通过相同 IPC Key 偷窥或破坏彼此内存数据。
+
+#+begin_src bash
+# 在独立 IPC 命名空间中创建共享内存段，退出后自动销毁且宿主机 ipcs 完全不可见
+sudo unshare --ipc bash -c '
+  ipcmk -M 1024
+  ipcs -m
+'
+ipcs -m
+#+end_src
+
+**** 4. PID Namespace（ ~pid~ / ~CLONE_NEWPID~ ，Linux 2.6.24）
+隔离进程编号空间且支持层级嵌套（父空间能看到子空间进程的真实宿主机 PID，子空间只能看到内部从 1 开始的编号）。首个进入该空间的进程成为专属 *PID 1* ，负责收割孤儿进程；一旦它退出，内核会自动向该空间内所有剩余进程发送 ~SIGKILL~ 。
+
+#+begin_src bash
+# --fork 派生子进程作为新空间 PID 1，--mount-proc 重新挂载 /proc 使 ps 显示隔离后的视图
+sudo unshare --pid --fork --mount-proc ps -ef
+# 输出仅包含 PID 1 的 ps 进程本身
+#+end_src
+
+**** 5. Network Namespace（ ~net~ / ~CLONE_NEWNET~ ，Linux 2.6.24）
+隔离整套网络协议栈：独立网卡设备、IPv4 / IPv6 地址、路由表、端口号空间、 ~iptables~ / ~nftables~ 防火墙规则、 ~/proc/net~ 以及抽象域 Unix Socket。新建空间默认只有一块未启用的 ~lo~ 回环网卡，通常通过成对的 *veth pair* 虚拟网线与网桥（Bridge）连通外部网络。
+
+#+begin_src bash
+# 创建命名网络空间 demo-net，拉起其内部 lo 网卡并查看独立网络栈
+sudo ip netns add demo-net
+sudo ip netns exec demo-net ip link set lo up
+sudo ip netns exec demo-net ip addr
+sudo ip netns delete demo-net
+#+end_src
+
+**** 6. User Namespace（ ~user~ / ~CLONE_NEWUSER~ ，Linux 3.8）
+隔离 UID / GID 编号与 Linux Capabilities 权限空间，支持层级嵌套。它最大的革命性意义在于： *普通非 root 用户无需任何特权即可创建 User Namespace* ，并在内部把自己映射成 UID 0（拥有该空间内全部 Capabilities，从而能够继续创建 Mount / PID / Network 等其他命名空间），而在宿主机视角下它依然只是毫无特权的普通用户！
+
+#+begin_src bash
+# 无需 sudo！普通用户直接获得隔离空间内的“假 root”身份
+unshare --user --map-root-user bash -c '
+  id
+  cat /proc/self/uid_map
+'
+# 输出：uid=0(root) gid=0(root)，但无法修改宿主机任何受保护文件
+#+end_src
+
+**** 7. Cgroup Namespace（ ~cgroup~ / ~CLONE_NEWCGROUP~ ，Linux 4.6）
+虚拟化进程在 ~/proc/<pid>/cgroup~ 中看到的 cgroup 根路径：将进程创建命名空间时所处的 cgroup 目录映射为内部根 ~/~ ，防止容器窥探宿主机切片拓扑，也避免容器迁移时路径不一致。
+
+#+begin_src bash
+sudo unshare --cgroup --fork cat /proc/self/cgroup
+# 输出变为：0::/
+#+end_src
+
+**** 8. Time Namespace（ ~time~ / ~CLONE_NEWTIME~ ，Linux 5.6）
+为每个命名空间维护独立的单调时钟（ ~CLOCK_MONOTONIC~ ）与开机时钟（ ~CLOCK_BOOTTIME~ ）偏移量（不隔离墙上时间 ~CLOCK_REALTIME~ ），常用于容器跨机热迁移（CRIU）后保持进程感知的开机时长与定时器连续，不因新宿主机开机时间不同而错乱。
+
+#+begin_src bash
+# 将新空间内的 boottime 向前偏移 1 天（86400 秒），观察内部 uptime 变化
+unshare --user --time --boottime 86400 --fork uptime -p
+#+end_src
+
+*** （二）核心系统调用与高阶操控机制
+
+**** 9. 三大核心系统调用： ~clone()~ / ~clone3()~ 、 ~unshare()~ 与 ~setns()~
+用户态操作命名空间的全部能力都浓缩在这三个系统调用中：
+- ~clone(2)~ / ~clone3(2)~ ：创建新进程的同时直接把它放进一个或多个新 Namespace。
+- ~unshare(2)~ ：让 *当前进程* 脱离原有 Namespace，迁入新建的隔离空间。
+- ~setns(2)~ ：打开 ~/proc/<pid>/ns/<type>~ 获取文件描述符（或自 Linux 5.8 起直接传入 ~pidfd~ 一次性加入目标进程的多个命名空间），让当前进程“钻进”一个已经存在的命名空间——这正是 ~nsenter~ 和 ~docker exec~ 的底层原理。
+
+#+begin_src bash
+# 钻进指定容器进程（假设 PID 为 2345）的网络命名空间，用宿主机的 tcpdump 抓包
+sudo nsenter -t 2345 -n tcpdump -i eth0 -c 5
+#+end_src
+
+**** 10. 命名空间持久化（Bind Mount Pinning）
+默认情况下，一旦某个命名空间里最后一个进程退出，内核就会自动销毁它。但如果对 ~/proc/<pid>/ns/<type>~ 执行一次 *bind mount* （或者保持打开的 fd），引用计数就大于 0，即使内部零进程该命名空间也会一直存在—— ~ip netns add~ 背后正是把它 bind mount 到了 ~/run/netns/~ ！
+
+#+begin_src bash
+# 将一个空闲的网络命名空间持久化挂载到 /tmp/pinned-netns
+touch /tmp/pinned-netns
+sudo unshare --net=/tmp/pinned-netns true
+# 尽管 true 已退出，该网络空间依然存活，可随时用 nsenter 进入
+sudo nsenter --net=/tmp/pinned-netns ip link
+sudo umount /tmp/pinned-netns && rm -f /tmp/pinned-netns
+#+end_src
+
+**** 11. 挂载传播策略（Mount Propagation）
+在 Mount Namespace 之间，内核允许按挂载点精细控制“新挂载事件是否跨命名空间同步”，共有四种传播模式：
+- ~shared~ （双向传播）：宿主机与容器互相同步挂载事件。
+- ~slave~ （单向从属）：宿主机新挂载会同步进容器，但容器内的挂载不会泄露到宿主机。
+- ~private~ （完全私有）：互不传播（默认安全模式）。
+- ~unbindable~ （禁止绑定）：私有的同时禁止被 ~mount --bind~ 复制。
+
+#+begin_src bash
+# 在当前挂载命名空间中把根挂载设为从属传播，防止内部挂载泄露到宿主机
+sudo mount --make-rslave /
+#+end_src
+
+**** 12. 彻底切根（ ~pivot_root(2)~ vs ~chroot(2)~ ）
+传统 ~chroot~ 仅改变了进程视角中的 ~/~ ，旧宿主机根文件系统依然挂在挂载树上，存在逃逸隐患；结合 Mount Namespace 使用 ~pivot_root(2)~ 可以真正替换整个命名空间的根挂载点，并把旧根文件系统彻底 ~umount~ 卸载掉。
+
+#+begin_src bash
+# 容器运行时切换 RootFS 的典型核心步骤（需在独立 Mount Namespace 中执行）
+mount --bind /var/lib/myrootfs /var/lib/myrootfs
+cd /var/lib/myrootfs && mkdir -p old_root
+pivot_root . old_root
+umount -l /old_root && rmdir /old_root
+#+end_src
+
+**** 13. 多用户 ID 区间映射（ ~uid_map~ / ~gid_map~ 与 ~/etc/subuid~ ）
+单个普通用户在新建 User Namespace 后，内核出于安全只允许它把自己的单个 UID 映射进去；若要运行包含 ~root~ 、 ~www-data~ 、 ~nobody~ 等多用户的完整发行版容器，需配合 ~/etc/subuid~ 与 ~/etc/subgid~ 分配连续子区间（通常 65536 个 ID），由带能力位的 ~newuidmap~ / ~newgidmap~ 写入映射表。
+
+#+begin_src bash
+# 查看当前用户分配到的从属 UID 区间（格式：用户名:起始宿主机UID:数量）
+grep "^$USER:" /etc/subuid
+# 示例输出：alice:100000:65536
+#+end_src
+
+**** 14. 延迟生效机制（ ~pid_for_children~ & ~time_for_children~ ）
+并非所有命名空间都能让当前进程在调用 ~unshare()~ 后立即切换：
+- ~PID~ ：如果一个运行中的进程突然改变自己的 PID，glibc 缓存与多线程信号机制会直接崩坏。
+- ~Time~ ：进程已映射的 vDSO 时钟页不能在中途突变。
+因此内核专门提供了 ~pid_for_children~ 与 ~time_for_children~ ： ~unshare()~ 仅修改“未来子进程将要加入的目标命名空间”，直到下一次 ~fork()~ 时才真正生效！
+
+#+begin_src bash
+# 观察 /proc/self/ns/ 下 pid 与 pid_for_children、time 与 time_for_children 的独立符号链接
+ls -l /proc/self/ns/
+#+end_src
+
+**** 15. 命名空间全局审计与层级反射（ ~nsfs~ ~ioctl~ & ~lsns~ ）
+内核 ~nsfs~ 为所有命名空间文件描述符提供了一组反射 ~ioctl~ （如 ~NS_GET_USERNS~ 查所属 User Namespace、 ~NS_GET_PARENT~ 查父级、 ~NS_GET_OWNER_UID~ 查创建者 UID），用户态可用 ~lsns~ 一目了然地巡检整机所有活跃命名空间。
+
+#+begin_src bash
+# 列出当前系统中所有活跃的 net、pid、user 命名空间及其进程数与启动命令
+sudo lsns -t net,pid,user
+#+end_src
+
+**** 16. ID 映射挂载（ID-mapped Mounts，Linux 5.12+）
+在 User Namespace 场景下，过去容器镜像的根文件系统文件属主都是宿主机 UID 0，为了让映射到 100000 的无根容器能正常读写，往往不得不把整个镜像层 ~chown -R~ 拷贝一遍。Linux 5.12 引入的 ID-mapped Mounts 允许在 *挂载层动态翻译文件 UID / GID* ，零拷贝、零磁盘写入即可在多个不同 User Namespace 间共享同一份底层镜像！
+
+#+begin_src bash
+# systemd-nspawn 利用 ID-mapped Mounts 自动映射无根容器文件系统所有权
+sudo systemd-nspawn -D /var/lib/machines/debian --private-users=pick --private-users-ownership=map -b
+#+end_src
+
+** 五、它的源代码是什么样的？
+
+与 ~cgroup~ 集中存放在 ~kernel/cgroup/~ 不同，Namespace 是“ *一个中心代理 + 八大子系统各自实现* ”的分布式设计。
+
+*** 1. 内核源码目录地图
+
+#+begin_src text
+linux/
+├── include/linux/
+│   ├── nsproxy.h              # 核心代理结构体 struct nsproxy
+│   ├── ns_common.h            # 所有命名空间的公共基类 struct ns_common
+│   └── proc_ns.h              # 统一多态操作接口 struct proc_ns_operations
+├── kernel/nsproxy.c           # copy_namespaces()、create_new_namespaces()、sys_setns()
+├── fs/nsfs.c                  # 伪文件系统 nsfs：承载 /proc/<pid>/ns/* 与 NS_GET_* ioctl
+├── fs/namespace.c             # Mount Namespace (struct mnt_namespace) 与挂载传播逻辑
+├── kernel/utsname.c           # UTS Namespace (struct uts_namespace)
+├── ipc/namespace.c            # IPC Namespace (struct ipc_namespace)
+├── kernel/pid_namespace.c     # PID Namespace (struct pid_namespace)
+├── net/core/net_namespace.c   # Network Namespace (struct net)
+├── kernel/user_namespace.c    # User Namespace (struct user_namespace) 与 uid_map 转换
+├── kernel/cgroup/namespace.c  # Cgroup Namespace (struct cgroup_namespace)
+└── kernel/time/namespace.c    # Time Namespace (struct time_namespace)
+#+end_src
+
+*** 2. 核心数据结构与关系图
+
+读 Namespace 源码时，有一个极其经典的架构细节非常值得留意： *8 种命名空间里，有 7 种挂在 ~task_struct->nsproxy~ 下，唯独 User Namespace 挂在 ~task_struct->cred->user_ns~ 下！*
+
+为什么？因为 Linux 所有的权限判定（UID / GID / Capabilities）都围绕进程的凭证对象 ~struct cred~ 展开；而且另外 7 种命名空间各自内部都保存了一个 ~user_ns~ 指针，用来明确“是谁创建了我、谁拥有操作我的权限”。
+
+#+begin_src text
++-------------------+
+| struct task_struct|
++-------------------+
+   |            |
+   | cred       | nsproxy
+   v            v
++--------+   +--------------------------------------------------+
+| cred   |   |                  struct nsproxy                  | (多进程引用计数共享)
+| user_ns|   |  uts_ns  -> struct uts_namespace                 |
++--------+   |  ipc_ns  -> struct ipc_namespace                 |
+    |        |  mnt_ns  -> struct mnt_namespace                 |
+    |        |  pid_ns_for_children -> struct pid_namespace     |
+    |        |  net_ns  -> struct net                           |
+    |        |  time_ns / time_ns_for_children -> time_namespace|
+    |        |  cgroup_ns -> struct cgroup_namespace            |
+    |        +--------------------------------------------------+
+    |                                    |
+    v                                    v
++----------------------+        (每个具体命名空间内均嵌入)
+| struct user_namespace|        +-------------------------------+
+|  parent -> (嵌套链)   | <----- | struct ns_common ns;          |
+|  uid_map / gid_map   | owner  |   inum (唯一 inode 号)         |
++----------------------+        |   ops -> proc_ns_operations   |
+                                +-------------------------------+
+#+end_src
+
+*** 3. 源码核心片段赏析
+
+**** （1） ~struct nsproxy~ 与多态接口 ~struct proc_ns_operations~
+在 ~include/linux/nsproxy.h~ 与 ~include/linux/proc_ns.h~ 中，内核用引用计数共享 ~nsproxy~ （普通 ~fork()~ 若不创建新命名空间，只需 ~get_nsproxy()~ 递增计数，几乎零成本），并通过函数指针表抽象所有命名空间的公共操作：
+
+#+begin_src c
+/* include/linux/nsproxy.h（关键字段节选） */
+struct nsproxy {
+    atomic_t count;
+    struct uts_namespace    *uts_ns;
+    struct ipc_namespace    *ipc_ns;
+    struct mnt_namespace    *mnt_ns;
+    struct pid_namespace    *pid_ns_for_children;
+    struct net              *net_ns;
+    struct time_namespace   *time_ns;
+    struct time_namespace   *time_ns_for_children;
+    struct cgroup_namespace *cgroup_ns;
+};
+
+/* include/linux/proc_ns.h：所有命名空间向 nsfs / setns 暴露的统一“接口” */
+struct proc_ns_operations {
+    const char *name;
+    int type;                                              /* CLONE_NEWNET 等标志 */
+    struct ns_common *(*get)(struct task_struct *task);    /* 获取进程当前命名空间 */
+    void (*put)(struct ns_common *ns);                     /* 释放引用计数 */
+    int (*install)(struct nsset *nsset, struct ns_common *ns); /* setns() 核心安装回调 */
+    struct user_namespace *(*owner)(struct ns_common *ns); /* 返回所属 user_namespace */
+};
+#+end_src
+
+**** （2）上游主线真实代码： ~time_ns_for_children~ 的读取实现
+下面这段摘自 Linux 主线 ~kernel/time/namespace.c~ 的代码，非常直观地印证了前文提到的 *延迟生效机制* ——读取 ~/proc/<pid>/timens_offsets~ 时，内核取的正是 ~nsproxy->time_ns_for_children~ 而非当前进程的 ~time_ns~ ：
+
+#+begin_src c
+/* kernel/time/namespace.c：读取进程为未来子进程准备的 Time Namespace */
+static struct ns_common *timens_for_children_get(struct task_struct *task)
+{
+    struct time_namespace *ns;
+    struct nsproxy *nsproxy;
+
+    guard(task_lock)(task);
+    nsproxy = task->nsproxy;
+    if (!nsproxy)
+        return NULL;
+
+    ns = nsproxy->time_ns_for_children;
+    get_time_ns(ns);
+    return &ns->ns;
+}
+#+end_src
+
+**** （3）为什么 ~unshare(2)~ 不能直接复用 ~clone(2)~ 的 ~copy_*~ ？
+在内核设计文档 ~Documentation/userspace-api/unshare.rst~ 中记录了一个很经典的工程权衡：
+- ~clone()~ 操作的是 *尚未开始运行的新进程* （ ~task_struct~ ），边分配边挂载即可，失败直接销毁新任务。
+- ~unshare()~ 操作的是 *正在活跃运行的当前进程* 。假如先修改了虚拟内存或某个命名空间，接着分配下一个命名空间时内存不足（ ~ENOMEM~ ），旧状态可能已经被释放，根本无法回滚！
+- 因此内核把所有分配逻辑拆分成 ~dup_*~ 辅助函数： ~unshare()~ 必须先 *把所有需要新建的命名空间全部分配并复制成功* ，最后才获取 ~task_lock()~ 一次性原子替换当前进程的 ~nsproxy~ 指针，并释放旧引用。
+
+** 六、 ~systemd~ 和容器怎么调用、使用它的？
+
+同样一套 Linux 内核 Namespace 接口， ~systemd~ 把它用成了“ *细粒度服务安全沙箱* ”，而容器引擎把它组合成了“ *完整的虚拟操作系统幻象* ”。
+
+*** （一） ~systemd~ 如何调用与使用 Namespace
+
+**** 1. 服务级声明式沙箱（ ~src/core/exec-invoke.c~ & ~src/core/namespace.c~ ）
+当你在 Unit 文件中启用安全加固指令时， ~systemd~ 在 ~fork()~ 出子进程后、 ~execve()~ 真正拉起业务二进制之前，由执行器逐项调用 ~unshare()~ / ~setns()~ 与 ~mount()~ 搭好“量身定制的牢笼”：
+
+| Unit 配置指令 | 底层使用的 Namespace | 内核执行动作 |
+|---------------+----------------------+--------------|
+| ~PrivateTmp=yes~ | *Mount* ( ~CLONE_NEWNS~ ) | 将宿主机私有子目录 bind mount 到服务视角下的 ~/tmp~ 与 ~/var/tmp~ |
+| ~ProtectSystem=strict~ | *Mount* ( ~CLONE_NEWNS~ ) | 将整个 ~/~ 根文件系统在服务挂载空间内重挂为只读，仅放行 ~ReadWritePaths=~ |
+| ~ProtectHome=yes~ | *Mount* ( ~CLONE_NEWNS~ ) | 将 ~/home~ 、 ~/root~ 挂载为空的只读目录（ ~tmpfs~ ）使其不可见 |
+| ~PrivateDevices=yes~ | *Mount* ( ~CLONE_NEWNS~ ) | 构建精简 ~/dev~ ，仅保留 ~/dev/null~ 、 ~/dev/zero~ 、 ~/dev/urandom~ 等安全伪设备 |
+| ~PrivateNetwork=yes~ | *Network* ( ~CLONE_NEWNET~ ) | 调用 ~unshare(CLONE_NEWNET)~ 并由 ~loopback_setup()~ 仅拉起 ~lo~ 回环网卡 |
+| ~PrivateIPC=yes~ | *IPC* ( ~CLONE_NEWIPC~ ) | 调用 ~unshare(CLONE_NEWIPC)~ 隔离 System V / POSIX 共享内存与信号量 |
+| ~PrivateUsers=yes~ | *User* ( ~CLONE_NEWUSER~ ) | 创建用户命名空间，仅映射 ~root~ 与当前服务 UID，其余宿主机账号映射为 ~nobody~ |
+| ~ProtectHostname=yes~ | *UTS* ( ~CLONE_NEWUTS~ ) | 隔离主机名空间，阻止服务篡改宿主机名 |
+| ~PrivatePIDs=yes~ | *PID* ( ~CLONE_NEWPID~ ) | 让服务运行在独立 PID 空间，无法窥探宿主机其他进程 |
+
+**** 2. 跨服务共享命名空间与完整 OS 容器 ~systemd-nspawn~
+- 服务之间可以通过 ~JoinsNamespaceOf=other.service~ 或 ~NetworkNamespacePath=/run/netns/xxx~ 调用 ~setns()~ 共享同一套网络或 ~/tmp~ 视图。
+- ~systemd-nspawn~ （源码 ~src/nspawn/nspawn.c~ ）更是直接组合 ~raw_clone(SIGCHLD | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWUSER | CLONE_NEWCGROUP)~ 拉起完整的 Linux 发行版容器；源码中甚至精细处理了权限时序—— *必须先在父 User Namespace 中通过* ~setns()~ *加入外部网络命名空间，之后再调用* ~clone(CLONE_NEWUSER)~ ，否则进入新 User Namespace 后便失去了操作父级网络空间的 ~CAP_SYS_ADMIN~ 能力！
+
+*** （二）容器（Docker / containerd / Podman / Kubernetes / runc）如何调用与使用 Namespace
+
+在云原生容器体系中，上层引擎（Docker / containerd / Podman）负责准备镜像 RootFS 并生成标准 *OCI Runtime Spec* （ ~config.json~ ），真正的命名空间装配则由低级运行时（ ~runc~ / ~crun~ ）完成。
+
+**** 1. OCI ~config.json~ 中的声明式配置
+在 OCI 规范的 ~linux.namespaces~ 数组中，每个条目有两种写法：
+- *省略* ~path~ ：告诉运行时调用 ~clone~ / ~unshare~ 为容器 *新建* 一个隔离命名空间。
+- *指定* ~path~ （如 ~/proc/1234/ns/net~ ）：告诉运行时调用 ~setns(2)~ *加入* 一个已有的命名空间！
+
+#+begin_src json
+{
+  "linux": {
+    "namespaces": [
+      { "type": "pid" },
+      { "type": "mount" },
+      { "type": "ipc" },
+      { "type": "uts" },
+      { "type": "cgroup" },
+      { "type": "network", "path": "/proc/1234/ns/net" },
+      { "type": "user" }
+    ],
+    "uidMappings": [
+      { "containerID": 0, "hostID": 100000, "size": 65536 }
+    ],
+    "gidMappings": [
+      { "containerID": 0, "hostID": 100000, "size": 65536 }
+    ]
+  }
+}
+#+end_src
+
+**** 2. 经典架构魔法：Kubernetes Pod 的“共享与隔离”本质
+为什么同一个 Kubernetes Pod 里的业务容器和 Sidecar 容器可以用 ~127.0.0.1~ 零延迟互访，甚至共享内存，但文件系统却彼此完全隔离？
+
+秘诀正是利用了上面提到的 ~path~ + ~setns(2)~ 组合拳：
+
+#+begin_src text
+                        +-------------------------------------+
+                        |      Pause (Infra) 容器 (先启动)     |
+                        |  创建并持有 Pod 专属的 Net / IPC / UTS|
+                        +------------------+------------------+
+                                           |
+                    +----------------------+----------------------+
+                    | setns() 加入同一 Net / IPC / UTS             | setns() 加入同一 Net / IPC / UTS
+                    v                                             v
+     +------------------------------+              +------------------------------+
+     |     业务容器 App (独立 mnt)   |              |   Sidecar 容器 Envoy (独立 mnt)|
+     |  - 自己的 RootFS 镜像         |              |  - 自己的 RootFS 镜像         |
+     |  - 共享 localhost & 同一 IP   | <=========>  |  - 共享 localhost & 同一 IP   |
+     +------------------------------+  127.0.0.1   +------------------------------+
+#+end_src
+
+1. kubelet 启动 Pod 时，首先启动一个什么都不干、只 ~pause()~ 休眠的极小 *Pause 容器* ，由它创建并占住整套 Pod 级 *Network、IPC、UTS* 命名空间（防止业务容器崩溃重启时网络栈消失）。
+2. 随后启动 Pod 内的业务容器与 Sidecar 时， ~containerd~ 会在它们的 ~config.json~ 里把 ~network~ / ~ipc~ / ~uts~ 的 ~path~ 指向 Pause 容器的 ~/proc/<pause-pid>/ns/*~ ，让 ~runc~ 调用 ~setns()~ 共享同一套网络与 IPC，而每个容器仍然新建各自独立的 *Mount Namespace* （各自挂载自己的镜像层）。
+
+**** 3. 硬核工程内幕： ~runc~ 为什么必须用 C 构造函数 ~nsexec()~ 抢跑 Go 运行时？
+~runc~ 是用 Go 语言写的，但在操作 Linux Namespace 时会撞上一堵铁墙：
+- Linux 内核硬性规定： *多线程进程严禁调用* ~setns(CLONE_NEWUSER)~ *或* ~unshare(CLONE_NEWNS)~ （直接返回 ~-EINVAL~ ）。
+- 而 Go 语言程序在进入 ~main()~ 之前，Go Runtime 就已经自动拉起多个 OS 线程（用于 GC 与 Goroutine 调度器），进程天生就是多线程的！
+
+为了绕开这个死结， ~runc~ 的 ~libcontainer/nsenter/nsexec.c~ 祭出了一个极其精妙的 Cgo 绝技：
+1. 利用 GCC 的 ~__attribute__((constructor))~ 注册了一个 C 语言初始化函数 ~nsexec()~ ——它会在动态链接器加载阶段、 *Go Runtime 尚未启动、进程仍严格处于单线程的宝贵窗口期* 率先执行。
+2. ~nsexec()~ 通过环境变量 ~_LIBCONTAINER_INITPIPE~ 拿到父进程传递过来的管道 fd，读出 bootstrap 数据（要加入的命名空间路径、 ~CLONE_NEW*~ 标志、 ~uid_map~ / ~gid_map~ ）。
+3. 依次在单线程 C 环境中安全执行 ~setns(2)~ -> ~clone(2)~ （即便没有 ~CLONE_NEW*~ 也必须 ~fork~ 子进程才能真正落入 PID Namespace）-> 写入 UID / GID 映射。
+4. 全部命名空间落位后，子进程退出 C 构造函数，把控制权正式交给 Go Runtime 完成挂载、 ~pivot_root(2)~ 与配置 ~seccomp~ ，最后通过 ~execve(2)~ 把自己替换成真正的容器业务进程！
+
+**** 4. ~docker exec~ / ~kubectl exec~ 的本质
+当你执行 ~docker exec -it my-app /bin/bash~ 进入一个正在运行的容器调试时，并没有启动什么神秘的 SSH 守护进程——底层依然是 ~runc exec~ 通过上述 ~nsexec()~ 依次对目标容器的 ~/proc/<container-pid>/ns/{ipc,uts,net,pid,mnt,cgroup,user}~ 调用 ~setns(2)~ ，然后 ~fork()~ 并 ~execve("/bin/bash")~ 。戴上和容器进程一模一样的“VR 眼镜”，你就瞬间置身于容器内部的世界了。

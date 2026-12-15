@@ -1,0 +1,693 @@
+#+title: systemd 全景深潜：历史背景、特性示例、源码剖析与 cgroup / Namespace 协同
+#+author: Hongbin Qu
+#+date: <2026-12-15 Tue>
+#+hugo_section: zh-cn/linux_coffee
+#+hugo_tags: "linux" "systemd" "cgroup" "namespace" "init"
+#+hugo_categories: "linux coffee"
+#+hugo_custom_front_matter: :logs ""
+#+hugo_custom_front_matter: :logs_descripe ""
+
+
+* systemd（Linux 系统与服务管理器）
+
+在聊完内核层的 [[file:cgroup.org][cgroup]] （资源围栏与电表）和 [[file:namespace.org][Namespace]] （进程隔离视图）之后，顺理成章就轮到用户态站在最顶端、以 *PID 1* 身份总揽全局的大管家—— ~systemd~ 了。
+
+如果把 Linux 内核比作一座拥有无数精密开关与仪表的巨型发电厂，那么 ~systemd~ 就是建在它之上的现代化中控室：它把内核晦涩的 ~cgroup~ 虚拟文件、 ~Namespace~ 系统调用、 ~udev~ 硬件事件与 ~eBPF~ 防火墙，统统收编成了一套清晰、统一、声明式的运维语言。
+
+** 一、诞生背景是什么？
+
+~systemd~ 诞生于 *2010 年* ，由 Red Hat 工程师 *Lennart Poettering* 与 *Kay Sievers* 发起。2010 年 3 月底，Lennart Poettering 发表了极具影响力的博客文章《Rethinking PID 1》，正式提出用一套全新的系统与服务管理器取代老旧的 *SysVinit* 。
+
+它的诞生并非偶然，而是当时 Linux 生态演进到特定阶段的必然产物：
+
+1. *硬件与使用场景的剧变* ：SysVinit 源自 1980 年代的 Unix System V，默认假设机器是静态的——硬件固定、单核 CPU、开机后很少插拔设备。但进入 2000 年代后期，多核处理器普及、笔记本电脑频繁休眠唤醒与切换 Wi-Fi / 蓝牙、USB 与热插拔设备成为常态，云计算与虚拟化也对秒级启动提出了严苛要求，传统静态串行启动模型彻底捉襟见肘。
+2. *其他操作系统的启发* ：Apple 在 macOS（Mac OS X 10.4）中推出的 ~launchd~ （按需激活、统一管理守护进程与定时任务）以及 Solaris 的 ~SMF~ （Service Management Facility，服务依赖与故障自愈）证明了现代 init 系统的可行性，直接启发了 ~systemd~ 的核心架构。
+3. *早期替代方案的局限* ：
+   - Ubuntu 开发的 *Upstart* 虽然引入了事件驱动模型，但对复杂依赖关系的处理存在逻辑倒置问题（需要“推”而非“拉”式依赖），在并行处理和状态管理上逐渐显露疲态。
+   - Gentoo 的 *OpenRC* 改进了依赖解析和并行启动，但仍延续传统 Shell 脚本模式，未深度整合新一代内核隔离能力。
+4. *Linux 内核现代特性的成熟* ：此时 Linux 内核已经具备 ~cgroups~ （控制组）、 ~namespaces~ （命名空间）、 ~epoll~ 、 ~autofs~ 、 ~inotify~ 、 ~seccomp~ 等强大原语。作者明确决定 *放弃跨 POSIX 兼容* ，深度绑定 Linux 内核，从而换取更简洁、强大且一致的系统能力。
+5. *主流发行版的全面迁移* ：2011 年 Fedora 15 率先默认采用 ~systemd~ ；随后 Arch Linux（2012）、openSUSE（2012）、RHEL / CentOS 7（2014）、Debian 8（2015）、Ubuntu 15.04（2015）相继切换。尽管早期曾因违背狭义的“Unix 单一职责哲学”引发激烈争论， ~systemd~ 最终凭借模块化组件（ /Building Blocks/ ）与工程上的巨大优势，成为现代 Linux 世界的事实标准。
+
+** 二、 ~systemd~ 的诞生解决了 Linux 存在的什么问题？
+
+在 ~systemd~ 出现之前，传统 Linux（以 SysVinit 为核心）在启动引导、服务治理与运维标准化方面长期存在以下八大痛点：
+
+| 痛点领域 | 传统 SysVinit 的问题 | ~systemd~ 的解决方案 |
+|----------+----------------------+----------------------|
+| *启动速度慢* | 依赖 ~/etc/init.d/~ 下大量串行 Shell 脚本，频繁 ~fork()/exec()~ ，无法利用多核 CPU | C 语言直接调用系统接口，结合依赖图并行启动与 *Socket / D-Bus 按需激活* ，大幅缩短启动耗时 |
+| *依赖管理脆弱* | 靠脚本文件名的数字前缀（如 ~S10network~ 、 ~S20sshd~ ）隐式排序，极易错乱 | 声明式依赖指令（ ~Requires=~ 、 ~Wants=~ 、 ~After=~ 、 ~Before=~ ），自动构建 DAG 精准调度 |
+| *进程追踪易失控* | 靠脆弱的 PID 文件（ ~/var/run/*.pid~ ）记录进程；守护进程双重 ~fork()~ 后易逃逸成孤儿进程，停止服务常杀不干净 | 每个服务强制归属独立的 *cgroup* ，无论派生多少子进程都能精确追踪、统计资源并彻底回收 |
+| *配置碎片化难移植* | 每个服务的 init 脚本动辄数百行 Bash，且各发行版函数库不兼容，维护成本极高 | 统一的声明式 INI 风格 *Unit 文件* ，几行即可描述服务，一份配置基本通吃各大主流发行版 |
+| *动态热插拔支持差* | 静态启动脚本难以响应网卡热插拔、外接存储挂载、网络状态瞬变 | 原生与 ~udev~ 联动，提供 ~.device~ 、 ~.automount~ 、 ~.path~ 等事件驱动单元 |
+| *缺乏自愈与监控* | 脚本拉起进程后即撒手不管，进程崩溃需额外引入 ~supervisord~ 、 ~monit~ 等第三方工具 | 内置就绪通知（ ~sd_notify~ ）、看门狗心跳（ ~WatchdogSec=~ ）与自动重启策略（ ~Restart=~ ） |
+| *日志分散且缺元数据* | 早期启动日志易丢失；各服务纯文本日志格式混乱，难以按服务、进程或时间精确关联 | ~systemd-journald~ 接管内核、早期引导与所有服务输出，提供结构化二进制日志与索引检索 |
+| *资源与安全隔离弱* | 传统服务常以 ~root~ 裸奔，配置 ~chroot~ / ~cgroups~ / ~seccomp~ 门槛极高 | 将内核命名空间、权限裁剪、系统调用过滤、Cgroup 限额封装为声明式配置，几行实现沙箱加固 |
+
+** 三、它由什么语言开发？
+
+~systemd~ 并非单一可执行文件，而是一个庞大的系统基础软件套件（仓库为 ~systemd/systemd~ ），其开发语言构成如下：
+
+- *核心主体：C 语言（GNU C / C11，代码占比超过 90%）*
+  - *选型原因* ：作为 PID 1（系统的第一个用户态进程）以及核心底层守护进程，它必须做到 *零重量级运行时依赖* （不能依赖 Python / JVM 等解释器）、极低的内存占用、微秒级启动响应，并且需要直接高效地调用 Linux 系统调用（如 ~clone~ 、 ~epoll~ 、 ~mount~ 、 ~bpf~ 、 ~seccomp~ ）和内核 Netlink / Cgroup 接口。
+  - *工程特色* ：大量利用 GCC / Clang 的 ~__attribute__((cleanup(...)))~ 扩展宏（如 ~_cleanup_free_~ 、 ~_cleanup_close_~ ），在 C 语言中实现类似 C++ RAII 的作用域自动清理机制，显著降低内存泄漏与文件描述符泄漏风险。
+- *内核态过滤逻辑：eBPF（BPF C）*
+  - ~systemd~ 内部集成了多个 eBPF 程序，用于实现服务级 IP 防火墙（ ~IPAddressDeny=~ / ~IPAddressAllow=~ ）、套接字绑定限制、设备权限控制与 I/O 计费。
+- *构建系统与辅助脚本*
+  - *Meson + Ninja* ：官方构建系统（取代了早期的 Autotools），负责跨架构编译与特性裁剪。
+  - *gperf* ：用于把海量的 Unit / 配置文件关键字编译成 O(1) 完美哈希表（如 ~journald-gperf.gperf~ 、 ~load-fragment-gperf.gperf~ ）。
+  - *Python* ：用于构建期的代码生成（如自动生成系统调用映射表、错误码与测试辅助）以及自动化测试套件。
+  - *Shell（Bash / POSIX sh）* ：用于集成测试脚本、环境探测与部分打包辅助任务。
+  - *XML（DocBook）与 Markdown* ：用于维护极其详尽的 ~man~ 手册页与设计文档。
+- *开源协议* ：核心库与大部分组件采用 *LGPL-2.1-or-later* ，部分独立工具与 ~udev~ 组件采用 *GPL-2.0-or-later* 。
+
+** 四、支持什么特性（全景梳理 + 简明示例）
+
+~systemd~ 已经从最初的 init 进程演进为覆盖 *服务编排、进程自愈、资源隔离、安全加固、日志诊断、网络时间、设备会话以及不可变系统管理* 的完整 Linux 系统层基础设施。以下按模块尽可能全面地列出其核心特性，并为每一项提供简明示例。
+
+*** （一）核心架构与 Unit 单元模型
+
+**** 1. 声明式服务管理（ ~.service~ Unit）
+最核心的单元类型，以声明式配置定义守护进程的启动方式、依赖顺序、环境变量与工作目录，支持 ~simple~ 、 ~exec~ 、 ~forking~ 、 ~oneshot~ 、 ~notify~ 、 ~dbus~ 等多种生命周期类型。
+
+#+begin_src ini
+# /etc/systemd/system/myapp.service
+[Unit]
+Description=My Web API Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/myapp
+ExecStart=/opt/myapp/server --port 8080
+Environment=APP_ENV=production
+
+[Install]
+WantedBy=multi-user.target
+#+end_src
+
+#+begin_src bash
+systemctl daemon-reload
+systemctl enable --now myapp.service
+#+end_src
+
+**** 2. Socket 激活（ ~.socket~ Unit，按需启动与零丢包重启）
+由 ~systemd~ 提前监听 TCP / UDP / Unix 套接字，仅当首个请求到达时才拉起后端服务，并将套接字文件描述符直接移交给进程；服务重启期间内核继续缓冲连接，客户端无感知。
+
+#+begin_src ini
+# /etc/systemd/system/my-api.socket
+[Unit]
+Description=My API Listening Socket
+
+[Socket]
+ListenStream=0.0.0.0:8080
+
+[Install]
+WantedBy=sockets.target
+#+end_src
+
+**** 3. 现代定时任务调度（ ~.timer~ Unit，替代 ~cron~ ）
+支持日历时间（ ~OnCalendar=~ ）、开机延迟（ ~OnBootSec=~ ）、上次执行完成后间隔（ ~OnUnitInactiveSec=~ ）、随机抖动防惊群（ ~RandomizedDelaySec=~ ）以及关机错过后开机自动补跑（ ~Persistent=true~ ），且每次运行日志自动进入 ~journald~ 。
+
+#+begin_src ini
+# /etc/systemd/system/db-backup.timer
+[Unit]
+Description=Daily Database Backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+#+end_src
+
+**** 4. 目标分组与系统状态编排（ ~.target~ Unit，替代 Runlevel）
+将一组相关的 Unit 逻辑聚合成里程碑状态（如 ~multi-user.target~ 对应传统多用户命令行模式， ~graphical.target~ 对应图形界面模式），支持同时激活多个自定义目标。
+
+#+begin_src bash
+# 查看当前默认启动目标
+systemctl get-default
+# 将服务器默认启动目标设为无图形界面的多用户模式
+systemctl set-default multi-user.target
+#+end_src
+
+**** 5. 文件路径监控触发（ ~.path~ Unit）
+基于内核 ~inotify~ 监控指定文件或目录的创建、修改或非空状态，一旦触发立即启动对应的 ~.service~ ，适合实现配置热重载或文件投递处理。
+
+#+begin_src ini
+# /etc/systemd/system/myapp-reload.path
+[Unit]
+Description=Watch myapp config changes
+
+[Path]
+PathModified=/etc/myapp/config.yaml
+Unit=myapp-reload.service
+
+[Install]
+WantedBy=multi-user.target
+#+end_src
+
+**** 6. 声明式挂载与按需自动挂载（ ~.mount~ 与 ~.automount~ Unit）
+将挂载点纳管为标准 Unit（自动解析 ~/etc/fstab~ ）， ~.automount~ 允许系统开机时仅注册挂载点而不立即挂载，直到首次访问该目录时才触发真正挂载，避免 NFS / 远程存储离线拖慢启动。
+
+#+begin_src ini
+# /etc/systemd/system/mnt-backup.automount
+[Unit]
+Description=Automount NFS Backup Share
+
+[Automount]
+Where=/mnt/backup
+TimeoutIdleSec=5min
+
+[Install]
+WantedBy=multi-user.target
+#+end_src
+
+**** 7. 设备单元与交换空间管理（ ~.device~ 与 ~.swap~ Unit）
+与 ~udev~ 联动将硬件设备抽象为 Unit，使服务可以等待特定磁盘或网卡就绪后再启动； ~.swap~ 则用于声明式管理交换分区或交换文件。
+
+#+begin_src ini
+# 在某 .service 的 [Unit] 段中声明等待外接磁盘就绪
+[Unit]
+BindsTo=dev-sdb1.device
+After=dev-sdb1.device
+#+end_src
+
+**** 8. Cgroup 层级切片与瞬态进程组（ ~.slice~ 与 ~.scope~ Unit）
+- ~.slice~ 不直接包含进程，而是 Cgroup 树的“树干与分支”，用于对一组服务统一分配资源预算（如 ~system.slice~ 、 ~user.slice~ 、 ~machine.slice~ ）。
+- ~.scope~ 是由外部程序（如容器运行时、登录管理器）派生出进程后，通知 ~systemd~ 纳管的运行时单元。
+
+#+begin_src ini
+# /etc/systemd/system/app-group.slice
+[Unit]
+Description=Resource Pool for Business Services
+
+[Slice]
+MemoryMax=4G
+CPUQuota=200%
+#+end_src
+
+**** 9. 模板单元与多实例化（ ~foo@.service~ ）
+通过一份带 ~@~ 的模板文件动态启动多个独立实例，在配置中用 ~%i~ （转义实例名）或 ~%I~ （还原实例名）自动替换参数。
+
+#+begin_src ini
+# /etc/systemd/system/worker@.service
+[Unit]
+Description=Queue Worker Instance %i
+
+[Service]
+ExecStart=/opt/app/worker --id=%i
+#+end_src
+
+#+begin_src bash
+# 一键启动 1 号和 2 号两个独立工作实例
+systemctl start worker@1 worker@2
+#+end_src
+
+**** 10. Drop-in 增量覆盖机制（ ~systemctl edit~ ）
+在不直接改动软件包提供的 ~/usr/lib/systemd/system/~ 原始文件的前提下，于 ~/etc/systemd/system/<unit>.d/override.conf~ 中追加或覆盖局部配置，软件升级时配置不会被冲掉。
+
+#+begin_src bash
+# 打开编辑器自动创建 /etc/systemd/system/nginx.service.d/override.conf
+systemctl edit nginx.service
+#+end_src
+
+#+begin_src ini
+[Service]
+LimitNOFILE=65535
+#+end_src
+
+**** 11. 瞬态临时单元（ ~systemd-run~ ）
+无需预先编写任何 Unit 文件，直接在命令行按需拉起一次性后台服务、临时定时任务或受 Cgroup 资源限制的独立进程。
+
+#+begin_src bash
+# 在限制 1GB 内存和 50% CPU 的临时 Scope 中执行编译任务
+systemd-run --scope -p MemoryMax=1G -p CPUQuota=50% make -j4
+#+end_src
+
+**** 12. 用户级服务管理器（ ~systemd --user~ ）
+每个普通非 ~root~ 用户都拥有一套独立的用户态 ~systemd~ 实例，用于管理个人桌面应用、同步工具或开发服务；配合 ~enable-linger~ 可在退出登录后继续运行。
+
+#+begin_src bash
+# 允许用户登出后保持用户级服务运行，并启用个人服务
+loginctl enable-linger "$USER"
+systemctl --user enable --now syncthing.service
+#+end_src
+
+*** （二）进程监管、容错与自愈能力
+
+**** 13. 精确的 Cgroup 进程树追踪与彻底清理
+彻底告别 PID 文件，所有派生子进程均位于同一个 Cgroup 叶子节点下，支持通过 ~KillMode=~ 控制停止服务时的信号清理策略（ ~control-group~ 清理全部、 ~mixed~ 先通知主进程再清理其余子进程、 ~process~ 仅杀主进程）。
+
+#+begin_src bash
+# 以树状结构直观查看整个系统的 Cgroup 与服务进程归属
+systemd-cgls -u nginx.service
+#+end_src
+
+**** 14. 自动重启、退避与防崩溃风暴（Restart & StartLimit）
+原生提供进程崩溃自动拉起、重启间隔、窗口期最大重试次数限制，以及彻底失败时的告警回调单元（ ~OnFailure=~ ）。
+
+#+begin_src ini
+[Unit]
+StartLimitIntervalSec=60
+StartLimitBurst=5
+OnFailure=alert-notify@%n.service
+
+[Service]
+ExecStart=/opt/myapp/server
+Restart=on-failure
+RestartSec=5s
+#+end_src
+
+**** 15. 就绪通知与健康看门狗（ ~sd_notify~ & ~WatchdogSec=~ ）
+对于 ~Type=notify~ 服务，进程完成端口绑定与初始化后再主动通知 ~systemd~ 进入 ~active~ 状态（避免依赖方过早连接失败）；启用看门狗后，若服务死锁未能按时发送心跳， ~systemd~ 将自动触发重启。
+
+#+begin_src ini
+[Service]
+Type=notify
+WatchdogSec=30s
+Restart=on-watchdog
+ExecStart=/opt/myapp/daemon
+#+end_src
+
+#+begin_src bash
+# 在脚本或程序中发送就绪通知与心跳的命令行等价方式
+systemd-notify --ready --status="Serving HTTP traffic"
+systemd-notify WATCHDOG=1
+#+end_src
+
+**** 16. 用户态热重启（ ~systemd-soft-reboot~ ）
+在不重启 Linux 内核、不重新走 BIOS / UEFI 硬件自检的前提下，仅重启用户空间（PID 1 与所有服务），可在几秒内完成基础运行库或只读根文件系统的平滑切换。
+
+#+begin_src bash
+# 执行用户态快速热重启
+systemctl soft-reboot
+#+end_src
+
+*** （三）资源控制与安全沙箱体系
+
+**** 17. 原生 Cgroup v2 资源配额控制
+无需手动操作 ~/sys/fs/cgroup~ ，直接在 Unit 文件中限制服务的 CPU 权重与上限、内存软硬限制、磁盘 I/O 吞吐及最大进程与线程数，防止单个异常业务拖垮整台宿主机。
+
+#+begin_src ini
+[Service]
+CPUQuota=80%
+MemoryHigh=512M
+MemoryMax=1G
+IOReadBandwidthMax=/dev/sda 50M
+TasksMax=256
+#+end_src
+
+**** 18. 声明式轻量级安全沙箱（Sandboxing）
+将 Linux Namespaces、Capabilities、Seccomp BPF 封装成直观开关，用几行配置即可把传统服务关进接近容器级别的“牢笼”。
+
+#+begin_src ini
+[Service]
+ExecStart=/opt/myapp/api
+# 根文件系统整体只读，仅放行必要目录可写
+ProtectSystem=strict
+ReadWritePaths=/var/lib/myapp
+# 屏蔽用户家目录、提供隔离的 /tmp、禁止提权
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# 屏蔽危险内核参数与模块加载
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+# 仅允许常规服务系统调用，禁用特权类调用
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+#+end_src
+
+**** 19. 动态临时用户（ ~DynamicUser=yes~ ）
+服务启动时自动动态分配一个临时 UID / GID，停止后立即释放，无需在 ~/etc/passwd~ 中维护静态系统账号；开启后还会自动联动启用 ~NoNewPrivileges=yes~ 、 ~ProtectSystem=strict~ 等强沙箱策略。
+
+#+begin_src ini
+[Service]
+ExecStart=/opt/myapp/worker
+DynamicUser=yes
+StateDirectory=myapp
+CacheDirectory=myapp
+#+end_src
+
+**** 20. 基于 eBPF 的服务级网络防火墙
+直接按服务粒度过滤入站与出站 IP / CIDR（底层自动编译加载 eBPF 程序挂载至对应 Cgroup），无需维护复杂的全局 ~iptables~ / ~nftables~ 规则。
+
+#+begin_src ini
+[Service]
+# 默认拒绝一切网络通信，仅放行本地回环与指定内网段
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=10.20.0.0/16
+#+end_src
+
+**** 21. 服务安全暴露度审计（ ~systemd-analyze security~ ）
+自动检查服务的全部沙箱选项，给出 0（最安全）到 10（完全裸奔）的综合暴露评分，并逐项提示可继续加固的配置。
+
+#+begin_src bash
+# 审计指定服务的安全沙箱加固得分与缺失项
+systemd-analyze security nginx.service
+#+end_src
+
+**** 22. 加密凭据管理（ ~systemd-creds~ ）
+使用 TPM2 芯片或宿主机密钥对密码、TLS 私钥、API Token 加密存储；服务启动时仅解密并挂载到该服务私有的只读内存目录（环境变量 ~CREDENTIALS_DIRECTORY~ ），避免敏感明文散落磁盘或暴露在命令行参数中。
+
+#+begin_src bash
+# 加密数据库密码
+echo -n "SuperSecretPass" | systemd-creds encrypt --name=dbpass - /etc/credstore.encrypted/dbpass.cred
+#+end_src
+
+#+begin_src ini
+# 在服务 Unit 中按需注入加密凭据
+[Service]
+LoadCredentialEncrypted=dbpass:/etc/credstore.encrypted/dbpass.cred
+ExecStart=/opt/myapp/server --pass-file=%d/dbpass
+#+end_src
+
+**** 23. 用户态 OOM 内存压力守护（ ~systemd-oomd~ ）
+基于内核 PSI（Pressure Stall Information）指标提前监测内存抖动与 Swap 耗尽趋势，在系统彻底卡死前按 Cgroup 优先级精准终止失控服务，比传统内核 OOM Killer 反应更快、粒度更可控。
+
+#+begin_src ini
+# 在非关键批处理服务中允许 oomd 在高内存压力下优先终止它
+[Service]
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=50%
+#+end_src
+
+**** 24. 无 SUID 的现代提权工具（ ~run0~ ）
+自 systemd v256 起引入，旨在替代存在历史安全包袱的 SUID 程序 ~sudo~ 。 ~run0~ 本身不含 SUID 位，而是通过 Polkit 鉴权后请求 PID 1 在干净隔离的上下文中派生特权进程，并自动以红色背景提示当前处于特权会话。
+
+#+begin_src bash
+# 以 root 身份执行命令，或切换到指定用户执行
+run0 apt update
+run0 -u postgres psql
+#+end_src
+
+*** （四）日志、诊断与性能分析体系
+
+**** 25. 结构化集中日志系统（ ~systemd-journald~ & ~journalctl~ ）
+统一收集内核日志（ ~kmsg~ ）、早期 initrd 日志、传统 ~syslog~ 以及所有服务的 ~stdout~ / ~stderr~ ；以带索引的二进制格式存储丰富的元数据（ ~_SYSTEMD_UNIT~ 、 ~_PID~ 、 ~_UID~ 、 ~PRIORITY~ 等），支持复杂过滤、JSON 导出、磁盘配额轮转与前向安全密封（FSS，防日志篡改）。更深入的企业级日志运维实战参见 [[file:../engineering/linux_ops/logs.org][企业级 systemd 日志管理实践]] 。
+
+#+begin_src bash
+# 查看 nginx 最近 1 小时内错误及以上级别日志，并以 JSON 输出
+journalctl -u nginx.service --since "1 hour ago" -p err -o json-pretty
+#+end_src
+
+**** 26. 启动性能与依赖图分析（ ~systemd-analyze~ ）
+精确统计固件、引导器、内核、initrd 与用户态各阶段的启动耗时，找出拖慢开机的关键路径，并可导出可视化 SVG 火焰图或 Graphviz 依赖关系图。
+
+#+begin_src bash
+# 查看总体启动耗时、各服务耗时排行与关键路径
+systemd-analyze time
+systemd-analyze blame
+systemd-analyze critical-chain
+systemd-analyze plot > boot-timeline.svg
+#+end_src
+
+**** 27. 崩溃转储统一管理（ ~systemd-coredump~ & ~coredumpctl~ ）
+接管内核 ~core_pattern~ ，在进程异常崩溃（如 ~SIGSEGV~ ）时自动捕获并压缩保存 Core Dump 文件及寄存器与堆栈摘要，支持随时检索并一键拉起 ~gdb~ 调试。
+
+#+begin_src bash
+# 列出历史崩溃记录并直接用 GDB 调试最近一次崩溃
+coredumpctl list
+coredumpctl gdb
+#+end_src
+
+*** （五）网络、时间、设备与系统运维套件
+
+**** 28. 动态设备管理（ ~systemd-udevd~ ）
+监听内核 ~uevent~ 事件，在硬件热插拔时自动加载驱动模块、创建 ~/dev~ 设备节点、维护持久化网卡与磁盘名称，并根据规则触发自定义脚本或 ~systemd~ Unit。
+
+#+begin_src conf
+# /etc/udev/rules.d/99-usb-sensor.rules
+# 插入指定厂商与型号的 USB 传感器时，自动创建固定软链接 /dev/my-sensor
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="my-sensor", MODE="0660"
+#+end_src
+
+**** 29. 声明式网络配置（ ~systemd-networkd~ & ~networkctl~ ）
+轻量级、无桌面依赖的网络管理守护进程，原生支持静态 IP、DHCP、VLAN、Bonding、Bridge、VXLAN 与 WireGuard，非常适合服务器、云主机与嵌入式环境。
+
+#+begin_src ini
+# /etc/systemd/network/20-wired.network
+[Match]
+Name=enp1s0
+
+[Network]
+DHCP=yes
+#+end_src
+
+#+begin_src bash
+networkctl status enp1s0
+#+end_src
+
+**** 30. 本地 DNS 解析、缓存与加密查询（ ~systemd-resolved~ & ~resolvectl~ ）
+提供本地 DNS 缓存、DNSSEC 校验、DNS-over-TLS（DoT）以及按网络接口拆分的 *Split DNS* （例如公司内网域名走 VPN DNS，公网域名走默认 DNS）。
+
+#+begin_src bash
+# 查看各网卡 DNS 分流状态并测试解析
+resolvectl status
+resolvectl query internal.corp.example
+#+end_src
+
+**** 31. 轻量级时间同步与时区管理（ ~systemd-timesyncd~ & ~timedatectl~ ）
+内置极简 SNTP 客户端，开箱即用即可保持系统时钟准确，并统一管理硬件时钟（RTC）与时区。
+
+#+begin_src bash
+timedatectl set-timezone Asia/Shanghai
+timedatectl set-ntp true
+timedatectl status
+#+end_src
+
+**** 32. 会话、多席位与电源事件管理（ ~systemd-logind~ & ~loginctl~ ）
+统一管理本地和 SSH 用户会话、权限分配（ACL）、合盖休眠与关机键行为，并提供 ~systemd-inhibit~ 机制让关键任务临时阻止系统休眠或关机。
+
+#+begin_src bash
+# 在大文件备份完成前阻止系统进入休眠或空闲关机
+systemd-inhibit --what=idle:sleep --why="Running nightly backup" /opt/scripts/backup.sh
+#+end_src
+
+**** 33. 声明式临时目录、系统用户与主机信息管理（ ~tmpfiles.d~ / ~sysusers.d~ / ~hostnamed~ / ~localed~ ）
+将系统初始化所需的目录权限、定期清理策略、系统账号创建全部声明化，避免在安装包脚本里手写 ~mkdir~ / ~useradd~ / ~cron~ 清理。
+
+#+begin_src conf
+# /etc/tmpfiles.d/myapp.conf
+# 启动时确保 /var/cache/myapp 存在（属主 myapp），并自动清理超过 7 天未访问的缓存文件
+d /var/cache/myapp 0750 myapp myapp 7d
+#+end_src
+
+#+begin_src conf
+# /etc/sysusers.d/myapp.conf
+# 声明式创建无登录 Shell 的系统运行账号
+u myapp - "My Application Service Account" /var/lib/myapp
+#+end_src
+
+*** （六）引导、容器与现代不可变系统特性
+
+**** 34. 极简 UEFI 引导加载器（ ~systemd-boot~ & ~bootctl~ ）
+轻量级 UEFI Boot Manager，原生配合 UKI（Unified Kernel Image，内核、initrd 与命令行打包为单一签名 EFI 文件）与 TPM2 实现极简、安全、快速的启动链。
+
+#+begin_src bash
+# 查看引导器状态、安全启动（Secure Boot）状态与所有启动菜单项
+bootctl status
+bootctl list
+#+end_src
+
+**** 35. 轻量级 OS 容器与虚拟机启动器（ ~systemd-nspawn~ / ~machinectl~ / ~systemd-vmspawn~ ）
+~systemd-nspawn~ 常被称为“增强版 ~chroot~ ”，可直接把完整 Linux 根文件系统或磁盘镜像作为完整 OS 容器引导起来（内部运行独立的 ~systemd~ ），并通过 ~machinectl~ 统一纳管；新版还提供 ~systemd-vmspawn~ 以相似接口快速拉起 QEMU 虚拟机。
+
+#+begin_src bash
+# 以完整系统模式（-b）启动 /var/lib/machines/debian 容器
+systemd-nspawn -D /var/lib/machines/debian -b
+#+end_src
+
+**** 36. 可移植服务与不可变系统扩展（ ~systemd-portabled~ / ~systemd-sysext~ / ~systemd-confext~ ）
+- *Portable Services* ：将服务程序、依赖库与 Unit 文件打包为单个只读磁盘镜像，直接附加到宿主机运行。
+- *sysext / confext* ：利用 OverlayFS 将只读扩展镜像无侵入地叠加到不可变操作系统的 ~/usr~ 或 ~/etc~ 上，随时热插拔调试工具或扩展组件。
+
+#+begin_src bash
+# 将可移植服务镜像附加到宿主机并合并系统扩展
+portablectl attach /var/lib/portables/myapp.raw
+systemd-sysext merge
+#+end_src
+
+**** 37. 声明式分区、原子更新与加密可迁移家目录（ ~repart~ / ~sysupdate~ / ~homed~ ）
+面向云原生与不可变 OS 的基础设施工具链：
+- ~systemd-repart~ ：首次开机自动按声明式规则扩容、创建并加密磁盘分区。
+- ~systemd-sysupdate~ ：支持基于 A/B 双分区镜像的原子化系统升级与自动回滚。
+- ~systemd-homed~ ：将用户账号元信息与 LUKS 加密家目录打包为自包含镜像，用户登出即卸载加密卷，支持跨机器迁移。
+
+#+begin_src bash
+# 创建一个基于 LUKS 加密的独立可迁移用户家目录
+homectl create alice --storage=luks --disk-size=20G
+#+end_src
+
+**** 38. 远程管理与标准 IPC 自动化接口（SSH 远程 / D-Bus / Varlink）
+~systemctl~ 原生支持通过 SSH 协议远程管理目标主机服务；同时所有组件均暴露 D-Bus 与轻量级 JSON-over-Socket 的 *Varlink* 接口（ ~varlinkctl~ ），便于运维平台以无解析文本的方式精准编程调用。
+
+#+begin_src bash
+# 直接在本机通过 SSH 远程查看目标服务器的 nginx 状态
+systemctl -H ops@10.0.0.5 status nginx.service
+
+# 通过 Varlink 接口以结构化 JSON 查询主机名服务元数据
+varlinkctl introspect /run/systemd/io.systemd.Hostname
+#+end_src
+
+** 五、它的源代码是什么样的？
+
+许多人误以为 ~systemd~ 是一个“把所有功能揉成一团的巨无霸单二进制”，但打开上游仓库 ~systemd/systemd~ 后会发现，它其实是一套 *高度模块化、工程品味极高的现代 C 语言代码库* ——PID 1 核心与 ~journald~ 、 ~networkd~ 、 ~udevd~ 、 ~logind~ 等几十个组件各自编译为独立守护进程，共享底层基础库，通过标准 IPC 协同工作。
+
+*** 1. 源码目录地图
+
+#+begin_src text
+systemd/
+├── src/
+│   ├── core/                    # PID 1 核心管理器 (systemd)
+│   │   ├── main.c               # 入口：早期挂载、cgroups 初始化、进入事件循环
+│   │   ├── manager.c / .h       # 全局状态机 Manager（持有全部 Unit、Job、sd_event）
+│   │   ├── unit.c / .h          # 抽象基类 Unit 与虚函数表 UnitVTable
+│   │   ├── service.c / socket.c / timer.c / mount.c / slice.c / scope.c ...
+│   │   ├── transaction.c / job.c# 依赖图事务求解器与异步 Job 队列
+│   │   ├── cgroup.c / dbus-cgroup.c  # Cgroup v2 实现、资源配额写入、Delegate= 委派
+│   │   ├── namespace.c          # Mount / Network / IPC 等沙箱命名空间构建
+│   │   ├── exec-invoke.c        # 服务执行器（sd-executor，fork 后 execve 前组装隔离环境）
+│   │   └── load-fragment-gperf.gperf # 声明式 Unit 指令 -> 结构体字段的 O(1) 完美哈希表
+│   ├── basic/ & shared/         # 基础工具库：_cleanup_ 宏、哈希表、cgroup-util.c、进程工具
+│   ├── libsystemd/              # 公共库：sd-event (epoll)、sd-bus (D-Bus)、sd-journal、sd-varlink
+│   ├── journal/                 # systemd-journald、journalctl、日志索引与 FSS 密封
+│   ├── systemctl/               # systemctl 客户端（通过 D-Bus / Varlink 与 PID 1 通信）
+│   ├── udev/                    # systemd-udevd 与 libudev
+│   ├── network/ & resolve/      # systemd-networkd 与 systemd-resolved
+│   ├── login/ & home/           # systemd-logind 与 systemd-homed
+│   ├── nspawn/ & vmspawn/       # 容器与虚拟机启动器
+│   ├── boot/                    # systemd-boot (UEFI EFI 引导器)
+│   ├── oom/ & creds/ & run/     # systemd-oomd、systemd-creds 与 run0
+├── units/                       # 默认内置的 .service / .target / .slice 模板文件
+└── meson.build                  # Meson 构建定义
+#+end_src
+
+*** 2. 四大核心工程设计思想
+
+1. *单线程异步事件循环（ ~sd_event~ + ~epoll~ ）* ：
+   PID 1 绝不能死锁或崩溃，因此 ~Manager~ 采用极简的单线程反应堆模型。它把一切外部事件都抽象为文件描述符并挂到同一个 ~epoll~ 上：POSIX 信号走 ~signalfd~ 、定时任务走 ~timerfd~ 、子进程退出走 ~pidfd~ / ~SIGCHLD~ 、cgroup 清空走 ~inotify~ 、 ~systemctl~ 控制指令走 D-Bus / Varlink Socket，整个 PID 1 主循环像一台精密时钟一样永不阻塞。
+2. *C 语言面向对象（ ~struct Unit~ + ~UnitVTable~ ）* ：
+   与 Linux 内核如出一辙，所有 11 种 Unit 都把通用结构 ~Unit meta;~ 放在各自结构体的开头，并在 ~UnitVTable~ 中注册各自的虚函数（如 ~start~ 、 ~stop~ 、 ~reload~ 、 ~coldplug~ 、 ~can_delegate~ ），让核心调度器只需面向抽象基类 ~Unit *~ 编程。
+3. *两阶段事务依赖求解器（ ~Transaction~ -> ~Job~ ）* ：
+   当你敲下 ~systemctl start nginx~ 时， ~systemd~ 并不是边算边启动，而是先在内存中创建一笔 ~Transaction~ 递归展开全部 ~Requires=~ / ~Wants=~ / ~Conflicts=~ / ~After=~ 依赖边，检测是否存在循环依赖或冲突；只有整笔事务校验合法后，才会原子提交为一组异步 ~Job~ 并行分发执行。
+4. *把服务隔离下沉到独立执行器（ ~systemd-executor~ ）与 RAII 宏* ：
+   现代 ~systemd~ 在启动服务时会把复杂的挂载、命名空间切换、Seccomp 和凭据加载交给独立子进程 ~systemd-executor~ （ ~exec-invoke.c~ ）完成，保证 PID 1 主体内存干净、攻击面极小；同时全仓普及 GCC 的 ~_cleanup_free_~ / ~_cleanup_close_~ 自动清理宏，大幅消灭 C 语言资源泄漏。
+
+*** 3. 上游源码核心片段赏析
+
+**** （1） ~_cleanup_free_~ RAII 宏与结构化日志（摘自 ~src/core/job.c~ ）
+下面这段真实源码负责在服务启动时向 ~journald~ 写入 ~Starting foo.service...~ 日志，可以看到极具代表性的 ~_cleanup_free_~ 自动释放风格以及 ~log_unit_struct()~ 附加 ~JOB_ID=~ 、 ~JOB_TYPE=~ 、 ~INVOCATION_ID=~ 结构化字段的做法：
+
+#+begin_src c
+/* src/core/job.c：向 journald 发出带完整元数据的服务启动日志 */
+static void job_emit_start_message(Unit *u, uint32_t job_id, JobType t) {
+        _cleanup_free_ char *free_ident = NULL; /* 离开作用域时编译器自动调用 free() */
+        const char *ident, *format;
+
+        assert(u);
+        if (!IN_SET(t, JOB_START, JOB_STOP, JOB_RELOAD))
+                return;
+
+        format = job_start_message_format(u, t);
+        ident = unit_status_string(u, &free_ident);
+
+        log_unit_struct(u, LOG_INFO,
+                        strjoina("MESSAGE=", format), ident,
+                        LOG_ITEM("JOB_ID=%" PRIu32, job_id),
+                        LOG_ITEM("JOB_TYPE=%s", job_type_to_string(t)),
+                        LOG_UNIT_INVOCATION_ID(u),
+                        t == JOB_START ? "MESSAGE_ID=" SD_MESSAGE_UNIT_STARTING_STR : ...);
+}
+#+end_src
+
+**** （2） ~UnitVTable~ 回调与 ~gperf~ 完美哈希配置映射
+每一个 Unit 类型的操作都落在各自的 ~UnitVTable~ 实现中（如 ~src/core/mount.c~ 中的 ~mount_stop(Unit *u)~ 回调）；而声明式配置文件（如 ~journald.conf~ 或 ~.service~ ）中的成百上千条配置指令，则通过 ~gperf~ 生成 O(1) 查找表，直接按 ~offsetof()~ 把解析结果写进目标 C 结构体：
+
+#+begin_src c
+/* src/journal/journald-gperf.gperf：配置项名 -> 解析函数 -> 结构体字段偏移量 */
+Journal.SystemMaxUse,         config_parse_iec_uint64, 0, offsetof(JournalConfig, system_storage_metrics.max_use)
+Journal.SystemMaxFileSize,    config_parse_iec_uint64, 0, offsetof(JournalConfig, system_storage_metrics.max_size)
+Journal.SystemKeepFree,       config_parse_iec_uint64, 0, offsetof(JournalConfig, system_storage_metrics.keep_free)
+Journal.SystemMaxFiles,       config_parse_uint64,     0, offsetof(JournalConfig, system_storage_metrics.n_max_files)
+#+end_src
+
+** 六、 ~systemd~ 与 ~cgroup~ 、 ~Namespace~ 之间是什么关系？
+
+把这三篇笔记放在一起俯瞰，Linux 现代运行时的“铁三角”立刻就清晰得像一张电路图：
+
+#+begin_tip
+一句话总结三者的关系：
+- *[[file:cgroup.org][cgroup]]* （内核态）：负责 *“管资源、记账单、收进程树”* （物理围栏与电表）。
+- *[[file:namespace.org][Namespace]]* （内核态）：负责 *“造幻象、隔视图、切权限边界”* （VR 眼镜）。
+- ~systemd~ （用户态 PID 1）：是 *内核原语的总编排者与消费者* ——它自己不发明隔离机制，而是把底层 ~cgroup~ 与 ~Namespace~ 编织成易用的服务管理、安全沙箱与容器底座！
+#+end_tip
+
+*** 1. 一条 ~systemctl start~ 如何同时调动三者？
+
+假设我们在服务器上部署了这样一个兼顾限流与强隔离的 ~myapp.service~ ：
+
+#+begin_src ini
+[Service]
+ExecStart=/opt/myapp/server
+MemoryMax=512M          # <-- 交给 cgroup v2
+CPUQuota=50%            # <-- 交给 cgroup v2
+DynamicUser=yes         # <-- 联动 Mount Namespace + 动态 UID
+PrivateTmp=yes          # <-- 交给 Mount Namespace
+PrivateNetwork=yes      # <-- 交给 Network Namespace
+ProtectSystem=strict    # <-- 交给 Mount Namespace
+#+end_src
+
+当你按下回车执行 ~systemctl start myapp.service~ 时，幕后发生了一场精准的三方协奏：
+
+#+begin_src text
+                     systemctl start myapp.service
+                                  |  (D-Bus / Varlink)
+                                  v
+                    +---------------------------+
+                    |    systemd (用户态 PID 1)  |
+                    |  Transaction 依赖图求解     |
+                    +-------------+-------------+
+                                  |
+         +------------------------+------------------------+
+         | (1) 调用内核 cgroup v2                           | (2) fork 出执行器，调用内核 Namespace
+         v                                                 v
++----------------------------------------+    +------------------------------------------+
+| /sys/fs/cgroup/system.slice/           |    | systemd-executor (exec-invoke.c)         |
+|   myapp.service/                       |    |  - unshare(CLONE_NEWNS)                  |
+|    ├── memory.max  <- "536870912"      |    |      mount / 只读 (ProtectSystem=strict) |
+|    ├── cpu.max     <- "50000 100000"   |    |      bind mount 私有 /tmp (PrivateTmp)   |
+|    ├── cgroup.procs <- 子进程 PID      |    |  - unshare(CLONE_NEWNET) + 拉起 lo       |
+|    └── cgroup.events (inotify 监控退出) |    |  - 切换动态 UID/GID + NoNewPrivileges    |
++----------------------------------------+    +--------------------+---------------------+
+                                                                   |
+                                                                   v  execve()
+                                                  +---------------------------------+
+                                                  |      /opt/myapp/server          |
+                                                  | (既被 cgroup 锁死资源，又活在     |
+                                                  |  Namespace 沙箱里的安全进程)     |
+                                                  +---------------------------------+
+#+end_src
+
+*** 2. 三者定位与分工全景对比
+
+| 维度 | ~cgroup~ | ~Namespace~ | ~systemd~ |
+|------+----------+-------------+-----------|
+| *运行层级* | Linux 内核态（Ring 0） | Linux 内核态（Ring 0） | Linux 用户态（PID 1 守护进程套件） |
+| *核心职责* | 资源配额（CPU、内存、I/O、PIDs）、用量统计、PSI 压力感知、进程树追踪与原子整杀 | 8 种全局资源视图隔离（Mount、UTS、IPC、PID、Net、User、Cgroup、Time） | 依赖编排、生命周期自愈、日志采集、将内核能力声明化封装 |
+| *操作接口* | ~/sys/fs/cgroup~ 虚拟文件系统（ ~kernfs~ ） | ~clone()~ / ~unshare()~ / ~setns()~ 系统调用 + ~/proc/<pid>/ns/*~ | 声明式 Unit 文件 + ~systemctl~ + D-Bus / Varlink API |
+| *依赖关系* | 独立内核子系统（与 Namespace 互不强依赖） | 独立内核子系统（含 Cgroup Namespace 辅助虚拟化路径） | *重度依赖 cgroup* （强制需要 cgroup 追踪服务进程）， *按需调用 Namespace* （实现服务沙箱与 ~systemd-nspawn~ ） |
+
+*** 3. ~systemd~ 、内核原语与容器生态（Docker / Kubernetes）的三角协作
+
+理解了这层关系，也就彻底看透了为什么人们常说 *“开启完整沙箱的 ~systemd~ 服务，本质上就是一个没有打包镜像层的轻量级容器”* ：
+
+- ~systemd~ *与容器共用了完全相同的内核引擎* ：容器引擎（ ~runc~ / ~crun~ ）和 ~systemd~ 在底层调用的都是同一套 Linux ~cgroup v2~ 和 8 种 ~Namespace~ ；区别在于容器还叠加了 *OCI 镜像分层（OverlayFS）* 与跨主机集群编排（Kubernetes）。
+- *二者在宿主机上通过“单写者原则 + 子树委派”和平共处* ：
+  - ~systemd~ 作为 PID 1 统一掌管宿主机根 ~/sys/fs/cgroup~ 树（Single-Writer）。
+  - 在生产推荐的 *systemd cgroup driver* 模式下， ~runc~ 通过 D-Bus 向 ~systemd~ 申请创建带 ~Delegate=yes~ 的瞬态 ~.scope~ 单元（如 ~kubepods-burstable-podxxx.slice/cri-containerd-xxx.scope~ ），由 ~systemd~ 统一落盘 ~cgroup~ 配额，而由 ~runc~ 自己调用 ~setns()~ / ~clone()~ 装配容器所需的 ~Namespace~ 与镜像 RootFS。
+  - 于是，从物理机开机到内核初始化，从 ~systemd~ 接管 PID 1 到 Kubernetes 调度万千容器，整套现代 Linux 基础设施完美地闭环在了一起。

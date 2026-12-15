@@ -1,0 +1,506 @@
+#+title: Linux cgroup 全景深潜：从内核源码到 systemd 与容器调度
+#+author: Hongbin Qu
+#+date: <2026-12-15 Tue>
+#+hugo_section: zh-cn/linux_coffee
+#+hugo_tags: "linux" "cgroup" "kernel" "systemd" "container"
+#+hugo_categories: "linux coffee"
+#+hugo_custom_front_matter: :logs ""
+#+hugo_custom_front_matter: :logs_descripe ""
+
+
+* Linux cgroup（Control Groups）
+
+如果说 *Namespaces* （命名空间）给 Linux 进程戴上了一副“VR 眼镜”，让它以为自己独占整台机器的 PID、网络和文件系统；那么 *cgroup* （Control Groups，控制组）就是套在进程脖子上的“物理围栏与电表”——它决定了这一组进程 *最多能吃多少 CPU、占多少内存、刷多快磁盘、开多少子进程* ，并把每一笔账单记得清清楚楚。
+
+从桌面电脑上的浏览器标签页隔离，到 ~systemd~ 对每一个后台服务的精准收束，再到 Kubernetes 集群上数以万计的 Pod 混部，背后真正扛起资源治理大旗的内核基石，正是 ~cgroup~ 。
+
+** 一、诞生背景是什么？
+
+~cgroup~ 的故事始于 *2006 年* 的 Google 数据中心。
+
+当时 Google 拥有全球规模最大的 Linux 服务器集群，为了压榨硬件利用率，他们需要在同一台物理机上“混部”不同优先级的任务——比如对延迟极度敏感的在线搜索服务，以及吃资源的离线 MapReduce 批处理作业。但当时的 Linux 内核几乎没有“把一组进程打包限流”的原生能力，一旦离线任务失控，就会把在线服务拖垮。
+
+于是，Google 工程师 *Paul Menage* 与 *Rohit Seth* 动手开发了一套通用内核框架，最初命名为 *Process Containers* （进程容器）。
+
+它的演进大致经历了三个关键阶段：
+
+1. *更名与合入主线（2007–2008）* ：2007 年，为了避免与内核社区里已经泛滥的 “container” 术语冲突，项目正式改名为 *Control Groups* （简称 ~cgroup~ ），并于 *2008 年 1 月随 Linux 2.6.24* 合并进主线内核。
+2. *cgroup v1 的野蛮生长与架构裂痕* ：早期的 *cgroup v1* 允许每个资源控制器（CPU、内存、块 I/O、设备等）各自挂载一棵独立的目录树。这在早期显得非常灵活，但很快暴露出难以根治的架构弊病：
+   - 同一个进程可以在 CPU 树里属于 A 组，在内存树里却属于 B 组，导致 *异步内存脏页回写（Buffered Writeback）* 这类跨子系统操作根本无法确定该把 I/O 算在谁头上。
+   - 多个用户态进程可以同时随意改写同一棵树，互相覆盖配置，极易冲突。
+   - 各个控制器由不同团队各自开发，文件命名、语义与行为五花八门。
+3. *cgroup v2 的推倒重来与一统江湖（2016 至今）* ：内核核心维护者 *Tejun Heo* 主导设计了全新的统一层级树架构—— *cgroup v2* ，于 *Linux 4.5（2016 年）* 正式宣告稳定。它强制 *单一统一层级树* 、确立 *非内部进程约束* 与 *单写者原则* ，并在后续 Linux 5.x / 6.x 中陆续加入 PSI 压力感知、原生冻结、原子整杀、eBPF 挂载、线程模式乃至设备显存控制（ ~dmem~ ）。如今主流 Linux 发行版、 ~systemd~ 与云原生容器生态已全面切换至 *cgroup v2* 。
+
+#+begin_tip
+很多人初学容器时会把 *Namespaces* 和 *cgroup* 混为一谈。记住一句最简单的口诀即可： *Namespaces 管“隔离视图”（你能看见什么），cgroup 管“资源配额与追踪”（你能用多少、属于哪一组）* 。两者加上 UnionFS / OverlayFS，共同拼出了现代 Linux 容器的底层骨架。
+#+end_tip
+
+** 二、cgroup 的诞生解决了 Linux 存在的什么问题？
+
+在 ~cgroup~ 出现之前，Linux 系统管理员手里只有 ~ulimit~ （ ~setrlimit~ ）、 ~nice~ 、 ~taskset~ 这些面向“单个进程”的传统工具，面对现代多任务与多租户场景，存在五大顽疾：
+
+| 历史痛点 | 传统工具的局限 | ~cgroup~ 的破局方式 |
+|----------+----------------+---------------------|
+| *缺乏进程组级配额* | ~ulimit~ 只约束单个进程；业务只要不断 ~fork()~ 就能轻松绕过单进程限制 | 以树状层级包裹整个进程树，所有子孙进程自动继承并共享父级资源上限 |
+| *无法防止“吵闹邻居”* | ~nice~ 只能调整相对权重，无法设置 CPU 硬上限、内存硬上限或磁盘带宽限流 | 提供 ~cpu.max~ 、 ~memory.max~ 、 ~io.max~ 、 ~pids.max~ 等硬性边界与水位保护 |
+| *进程树易逃逸、难清理* | 守护进程双重 ~fork()~ 后父进程变为 PID 1，脱离原启动者追踪，极难彻底查杀 | 进程无法自行逃出所属 cgroup（除非有权限迁移），支持 ~cgroup.kill~ 原子级整树清零 |
+| *缺乏细粒度账单与压力感知* | 只能看整机负载或零散的 ~/proc/<pid>~ ，难以统计某业务真实开销与内存抖动 | 原生提供层级化精确统计（ ~*.stat~ ）与 PSI（ ~*.pressure~ ）压力阻塞指标 |
+| *无法支撑现代容器与混部* | 单机多租户隔离只能靠重量级虚拟机（KVM / Xen），资源损耗大、启动慢 | 与 Namespaces 协同实现轻量级 OS 隔离，成就 Docker、Podman 与 Kubernetes 生态 |
+
+** 三、它由什么语言开发？
+
+~cgroup~ 不是一个独立的用户态软件，而是 *Linux 内核的原生核心子系统* ：
+
+- *核心代码：100% 使用 C 语言（GNU C / Linux Kernel C）编写* ，直接编译进内核镜像（ ~vmlinux~ ），零外部依赖，运行在内核态（Ring 0），直接介入进程调度器（CFS / EEVDF）、虚拟内存子系统（MM）、块设备层（Block Layer）和网络协议栈。
+- *内核可编程扩展：eBPF（BPF C）* ：现代 cgroup v2 通过 ~kernel/bpf/cgroup.c~ 支持在任意 cgroup 节点挂载 eBPF 程序，用安全沙箱化的字节码取代硬编码控制器（如设备访问控制与网络过滤）。
+- *构建与测试辅助* ：构建系统采用内核标准的 *Kconfig / Kbuild（Makefile）* ；内核自带的回归测试套件（ ~/tools/testing/selftests/cgroup/~ ）主要由 *C 语言与 Shell 脚本* 编写。
+- *开源协议* ：遵循 Linux 内核主线的 *GPL-2.0* 协议。
+
+** 四、支持什么特性（全景梳理 + 简明示例）
+
+以下以现代主流的 *cgroup v2* （挂载点通常位于 ~/sys/fs/cgroup~ ）为主线，涵盖其核心机制与全部资源控制器，并在最后补充 v1 遗留控制器的现代演进对照。
+
+*** （一）核心框架与组织机制
+
+**** 1. 统一层级树与自顶向下控制器委派（ ~cgroup.controllers~ & ~cgroup.subtree_control~ ）
+在 cgroup v2 中，所有控制器共享同一棵目录树。父节点必须显式把控制器写入 ~cgroup.subtree_control~ ，子节点才能获得对应控制能力，避免不必要的内核记账开销。
+
+#+begin_src bash
+# 创建子 cgroup 目录，查看可用控制器，并向下一级启用 cpu、memory、io、pids
+mkdir -p /sys/fs/cgroup/demo
+cat /sys/fs/cgroup/cgroup.controllers
+echo "+cpu +memory +io +pids" > /sys/fs/cgroup/cgroup.subtree_control
+#+end_src
+
+**** 2. 进程迁移与原子创建进组（ ~cgroup.procs~ & ~CLONE_INTO_CGROUP~ ）
+通过向 ~cgroup.procs~ 写入 PID 即可把整个进程迁入目标组，其后续 ~fork()~ 出的子进程自动继承归属；自 *Linux 5.7* 起还支持通过 ~clone3()~ 系统调用传入 ~CLONE_INTO_CGROUP~ 标志，在进程诞生瞬间原子落入目标 cgroup，彻底消除“先创建、后迁移”的竞态窗口。
+
+#+begin_src bash
+# 将当前 Shell 进程（及其后续启动的子命令）迁入 /sys/fs/cgroup/demo/app
+mkdir -p /sys/fs/cgroup/demo/app
+echo $$ > /sys/fs/cgroup/demo/app/cgroup.procs
+cat /proc/self/cgroup
+#+end_src
+
+**** 3. 线程模式（Threaded Mode， ~cgroup.type~ & ~cgroup.threads~ ）
+默认情况下 cgroup 以进程为粒度（Domain 模式），同一进程的所有线程必须待在同一个组里。若业务需要对单个进程内的不同线程（例如数据库主线程与后台压缩线程）做精细区分，可将子 cgroup 切换为 ~threaded~ 模式（支持 ~cpu~ 、 ~cpuset~ 、 ~pids~ 、 ~perf_event~ 四个线程级控制器）。
+
+#+begin_src bash
+mkdir -p /sys/fs/cgroup/demo/app/bg-threads
+echo threaded > /sys/fs/cgroup/demo/app/bg-threads/cgroup.type
+# 将指定线程 TID 迁入线程型子 cgroup
+echo 12345 > /sys/fs/cgroup/demo/app/bg-threads/cgroup.threads
+#+end_src
+
+**** 4. 非内部进程约束与安全子树委派（No Internal Processes & Delegation）
+cgroup v2 规定：除根节点外， *只要一个节点向下启用了控制器，它自己就不能直接挂进程* （进程只能待在叶子节点），消除父节点进程与子组竞争资源的歧义；同时支持通过标准文件属主权限把整棵子树安全委派（Delegation）给非 ~root~ 用户或容器运行时自主管理。
+
+#+begin_src bash
+# 将 /sys/fs/cgroup/demo/user-box 子树委派给普通用户 alice
+mkdir -p /sys/fs/cgroup/demo/user-box
+chown -R alice:alice /sys/fs/cgroup/demo/user-box
+# 此后 alice 可在 user-box 内部自由创建子目录并设置限额，但绝无法突破父级上限
+#+end_src
+
+**** 5. 原子冻结与解冻整组进程（ ~cgroup.freeze~ ）
+向 ~cgroup.freeze~ 写入 ~1~ 即可暂停组内及所有后代子组中的全部进程（使其不再被 CPU 调度），写 ~0~ 瞬间恢复；常用于排查线上异常现场、容器快照（CRIU 检查点）或应急止血。
+
+#+begin_src bash
+# 冻结整个 cgroup 中的所有进程，再查看冻结状态，最后恢复运行
+echo 1 > /sys/fs/cgroup/demo/app/cgroup.freeze
+grep frozen /sys/fs/cgroup/demo/app/cgroup.events
+echo 0 > /sys/fs/cgroup/demo/app/cgroup.freeze
+#+end_src
+
+**** 6. 原子级彻底杀死整棵进程树（ ~cgroup.kill~ ，Linux 5.14+）
+传统杀进程树常遇到“一边杀、一边 ~fork()~ ”的竞态（比如 Fork 炸弹）。向 ~cgroup.kill~ 写入 ~1~ 后，内核会原子锁定该 cgroup 及所有子孙，一次性向全部进程发送 ~SIGKILL~ ，绝不留活口。
+
+#+begin_src bash
+# 一键彻底清空该组及所有子组中的进程
+echo 1 > /sys/fs/cgroup/demo/app/cgroup.kill
+#+end_src
+
+**** 7. 状态变更异步事件通知（ ~cgroup.events~ ）
+服务管理器和容器运行时无需死循环轮询目录，只需通过 ~inotify~ 或 ~poll~ 监听 ~cgroup.events~ 文件：一旦组内最后一个进程退出（ ~populated~ 变为 ~0~ ）或冻结完成（ ~frozen~ 变为 ~1~ ），内核立刻推送通知。
+
+#+begin_src bash
+cat /sys/fs/cgroup/demo/app/cgroup.events
+# 典型输出：
+# populated 1
+# frozen 0
+#+end_src
+
+**** 8. Cgroup 命名空间虚拟化（Cgroup Namespace， ~CLONE_NEWCGROUP~ ）
+结合命名空间特性，容器内部看到的 ~/proc/self/cgroup~ 会将自身所属 cgroup 映射为虚拟根 ~/~ ，既隐藏宿主机目录拓扑防止信息泄露，也让容器迁移后路径保持一致。
+
+#+begin_src bash
+# 创建一个新的 cgroup namespace 并查看进程视角的 cgroup 路径
+unshare --cgroup --fork cat /proc/self/cgroup
+# 输出变为：0::/
+#+end_src
+
+**** 9. 压力阻塞信息（PSI — Pressure Stall Information）
+为每个 cgroup 提供 ~cpu.pressure~ 、 ~memory.pressure~ 和 ~io.pressure~ 指标，以百分比量化“因争抢资源而卡顿的时间比例”（区分 ~some~ 部分任务阻塞与 ~full~ 全部任务阻塞），并允许向该文件写入触发阈值实现事件驱动的提前告警（这正是 ~systemd-oomd~ 的核心依据）。
+
+#+begin_src bash
+cat /sys/fs/cgroup/demo/app/memory.pressure
+# 典型输出：
+# some avg10=1.20 avg60=0.45 avg300=0.10 total=182340
+# full avg10=0.30 avg60=0.12 avg300=0.02 total=42110
+#+end_src
+
+**** 10. eBPF 可编程钩子挂载（Cgroup BPF）
+内核允许在任意 cgroup 上挂载多种类型的 eBPF 程序（设备访问过滤、Socket 创建与连接拦截、入出站数据包过滤、 ~sysctl~ 读写控制、 ~sockopt~ 改写等），且自动沿祖先链继承生效。
+
+#+begin_src bash
+# 查看挂载在某个 cgroup 节点上的所有 eBPF 程序
+bpftool cgroup tree /sys/fs/cgroup/system.slice/nginx.service
+#+end_src
+
+*** （二）全量资源控制器（Controllers）
+
+**** 11. CPU 调度与带宽控制（ ~cpu~ ）
+控制处理器时间分配，支持相对权重（ ~cpu.weight~ ，范围 1–10000，默认 100）、硬性带宽限流（ ~cpu.max~ ，格式为 ~配额 周期~ 微秒）、突发积攒配额（ ~cpu.max.burst~ ）、空闲调度模式（ ~cpu.idle~ ，仅在无普通任务时运行）以及详细用量统计（ ~cpu.stat~ ）。
+
+#+begin_src bash
+# 限制该组每 100ms 最多消耗 50ms CPU 时间（即硬上限 0.5 核），权重设为 200
+echo "50000 100000" > /sys/fs/cgroup/demo/app/cpu.max
+echo 200 > /sys/fs/cgroup/demo/app/cpu.weight
+cat /sys/fs/cgroup/demo/app/cpu.stat
+#+end_src
+
+**** 12. 内存与 Swap 精细治理（ ~memory~ ）
+拥有极为优雅的 *四层水位线模型* ：
+- ~memory.min~ ：硬性保底保护，系统内存吃紧时绝不回收低于此值的内存。
+- ~memory.low~ ：软性尽力保护，优先回收其他组内存。
+- ~memory.high~ ：弹性节流线，超过后对进程减速并施加同步回收压力，但 *不直接触发 OOM* 。
+- ~memory.max~ ：硬上限，无法回收时立即在组内触发 OOM Killer（若设置 ~memory.oom.group=1~ ，则把整组所有进程一并清理，防止业务处于半死不活的状态）。
+此外还支持 ~memory.swap.max~ 限制交换空间、 ~memory.peak~ 记录历史峰值、 ~memory.reclaim~ 主动触发外部内存回收。
+
+#+begin_src bash
+echo 256M > /sys/fs/cgroup/demo/app/memory.low
+echo 512M > /sys/fs/cgroup/demo/app/memory.high
+echo 1G   > /sys/fs/cgroup/demo/app/memory.max
+echo 0    > /sys/fs/cgroup/demo/app/memory.swap.max
+echo 1    > /sys/fs/cgroup/demo/app/memory.oom.group
+#+end_src
+
+**** 13. 块设备 I/O 限流与延迟保护（ ~io~ ）
+按块设备主次设备号（如 ~8:0~ 对应 ~/dev/sda~ ）精确控制读写吞吐（ ~rbps~ / ~wbps~ ）、每秒 I/O 次数（ ~riops~ / ~wiops~ ）、权重（ ~io.weight~ ）以及延迟保护目标（ ~io.latency~ ）。在 cgroup v2 统一树下，连 *Page Cache 脏页异步回写* 也能精准记账并限速。
+
+#+begin_src bash
+# 限制主次设备号 8:0 的读取速率为 10MB/s、写入 IOPS 上限为 500
+echo "8:0 rbps=10485760 wiops=500" > /sys/fs/cgroup/demo/app/io.max
+cat /sys/fs/cgroup/demo/app/io.stat
+#+end_src
+
+**** 14. 进程与线程数量控制（ ~pids~ ）
+专门用于防御 Fork 炸弹：在内存耗尽前就截断失控的进程派生，超过 ~pids.max~ 后任何 ~fork()~ / ~clone()~ 都会直接收到 ~-EAGAIN~ 错误。
+
+#+begin_src bash
+# 限制该组最多存在 64 个进程/线程，并查看当前数与峰值
+echo 64 > /sys/fs/cgroup/demo/app/pids.max
+cat /sys/fs/cgroup/demo/app/pids.current
+cat /sys/fs/cgroup/demo/app/pids.peak
+#+end_src
+
+**** 15. CPU 核心与 NUMA 亲和性控制（ ~cpuset~ ）
+把一组进程钉死在指定的物理 CPU 核心与 NUMA 内存节点上，减少跨核缓存失效与跨 NUMA 访问延迟；还支持 ~cpuset.cpus.partition~ 划出独占核心（ ~root~ / ~isolated~ ）给实时或高频交易任务。
+
+#+begin_src bash
+# 仅允许使用 0-3 号 CPU 核心与 0 号 NUMA 节点内存
+echo "0-3" > /sys/fs/cgroup/demo/app/cpuset.cpus
+echo "0"   > /sys/fs/cgroup/demo/app/cpuset.mems
+#+end_src
+
+**** 16. 大页内存控制（ ~hugetlb~ ）
+限制与统计进程组对 HugePages（如 2MB、1GB 大页）的占用与预留，防止数据库或 DPDK 等大页应用耗尽宿主机大页池。
+
+#+begin_src bash
+# 限制该组最多使用 1GB 的 2MB 规格大页
+echo 1073741824 > /sys/fs/cgroup/demo/app/hugetlb.2MB.max
+#+end_src
+
+**** 17. RDMA 高速网络硬件资源控制（ ~rdma~ ）
+面向 InfiniBand / RoCE 等 RDMA 网卡，按设备限制 HCA Handle 与 HCA Object 配额，防止 HPC 或 AI 分布式训练任务中某个容器独占硬件队列资源。
+
+#+begin_src bash
+# 限制使用 mlx5_0 网卡时最多持有 2 个 HCA 句柄和 2000 个对象
+echo "mlx5_0 hca_handle=2 hca_object=2000" > /sys/fs/cgroup/demo/app/rdma.max
+#+end_src
+
+**** 18. 杂项标量硬件资源控制（ ~misc~ ）
+用于管控难以归入 CPU、内存或 I/O 的平台稀有标量资源，例如 AMD SEV / SEV-ES 机密虚拟机的加密密钥槽（ASID）数量。
+
+#+begin_src bash
+# 限制该组最多分配 10 个 AMD SEV 机密计算资源槽
+echo "sev 10" > /sys/fs/cgroup/demo/app/misc.max
+#+end_src
+
+**** 19. 设备内存与 GPU 显存控制（ ~dmem~ ，Linux 6.14+ 新增）
+Linux 内核较新引入的设备内存控制器（Device Memory Controller），沿用与 ~memory~ 控制器一致的 ~min~ / ~low~ / ~max~ 语义，直接按 DRM 设备区域对 GPU 显存（VRAM）等设备内存进行层级化配额隔离。
+
+#+begin_src bash
+# 限制该组在指定 GPU 的 vram0 区域最多使用 1GB 显存
+echo "drm/0000:03:00.0/vram0 1073741824" > /sys/fs/cgroup/demo/app/dmem.max
+#+end_src
+
+**** 20. 性能事件按组采样（ ~perf_event~ ）
+配合 ~perf~ 工具对指定 cgroup 内的所有进程统一采集硬件性能计数器（如 CPU 周期、缓存未命中、分支预测失败），无需逐个追踪动态变化的 PID。
+
+#+begin_src bash
+# 统计 demo/app 整个控制组在 5 秒内的 CPU 周期与指令数
+perf stat -e cycles,instructions -G demo/app -a sleep 5
+#+end_src
+
+**** 21. cgroup v1 遗留控制器去向对照
+在阅读老资料或维护旧集群时，常会碰到若干 cgroup v1 专属控制器，它们在 v2 中已被更现代的机制取代或合并：
+
+| v1 控制器 | 原始功能 | v2 中的现代替代方案 |
+|-----------+----------+---------------------|
+| ~cpuacct~ | 单独统计 CPU 用量 | 直接并入 ~cpu~ 控制器的 ~cpu.stat~ |
+| ~freezer~ | 独立挂载树冻结进程 | 内置为核心通用接口 ~cgroup.freeze~ |
+| ~devices~ | 字符/块设备白名单 | 由 eBPF 钩子 ~BPF_CGROUP_DEVICE~ 取代 |
+| ~net_cls~ / ~net_prio~ | 给网络包打流量分类标签 | 由 eBPF 钩子与 ~nftables~ cgroup v2 匹配取代 |
+
+** 五、它的源代码是什么样的？
+
+翻开 Linux 内核源码树， ~cgroup~ 的设计堪称“面向对象思想在 C 语言中的典范”——它把 *通用树形骨架* 、 *虚拟文件系统* 与 *各个资源控制器* 高度解耦。
+
+*** 1. 内核源码目录地图
+
+#+begin_src text
+linux/
+├── include/linux/
+│   ├── cgroup-defs.h        # 核心结构体定义：cgroup、cgroup_subsys、cgroup_subsys_state、css_set、cftype
+│   ├── cgroup.h             # 对内核其他子系统暴露的 inline 辅助函数（如 task_css、cgroup_sk_alloc）
+│   └── cgroup_subsys.h      # 所有已注册控制器的宏清单：SUBSYS(cpuset)、SUBSYS(cpu)、SUBSYS(memory)...
+├── kernel/cgroup/
+│   ├── cgroup.c             # cgroup 核心引擎：层级树管理、v2 通用文件、进程迁移、fork/exit 钩子
+│   ├── cgroup-v1.c          # cgroup v1 历史兼容实现
+│   ├── pids.c / freezer.c / cpuset.c / rdma.c / misc.c / dmem.c  # 内置资源控制器
+├── kernel/bpf/cgroup.c      # cgroup eBPF 挂载、祖先链合并计算与钩子执行器
+├── mm/memcontrol.c          # memory 控制器（struct mem_cgroup）
+├── kernel/sched/core.c      # cpu 控制器（struct task_group）
+├── block/blk-cgroup.c       # io 控制器（struct blkcg）
+└── fs/kernfs/               # 底层伪文件系统引擎（cgroup 复用 kernfs 实现目录与虚拟文件）
+#+end_src
+
+*** 2. 核心数据结构与“格（Lattice）”关系模型
+
+初看 cgroup 源码的人常会疑惑： *为什么 ~task_struct~ 不直接保存一个指向 ~struct cgroup~ 的指针，非要在中间插一个 ~struct css_set~ ？*
+
+答案藏在两个工程考量里：
+1. *多对多解耦与内存节省* ：历史上 v1 允许多个层级树并存，同一进程可能属于多个 cgroup；而同一个组里通常有成百上千个进程，它们共享完全相同的控制器状态组合。把这组指针打包成可引用计数的 ~css_set~ 放入全局哈希表复用，成百上千个进程只需各自存一个指针！
+2. *热路径零开销读取* ：调度器、内存分配器每微秒都要查询“当前进程属于哪个 ~mem_cgroup~ / ~task_group~ ”。通过 ~current->cgroups->subsys[subsys_id]~ 只需两次指针解引用（配合 RCU 无锁保护）就能直达具体控制器的私有结构体，快到极致。
+
+五大核心结构体关系如下：
+
+#+begin_src text
++-------------------+         +-----------------------------+
+| struct task_struct| ------> |       struct css_set        |  (全局哈希去重，多进程共享)
+|  (进程/线程描述符) | cgroups |  subsys[CGROUP_SUBSYS_COUNT]|
++-------------------+         |  dfl_cgrp ----------------------------------+
+                              +-----------------------------+               |
+                                 |        |        |                        |
+                    +------------+        |        +------------+           v
+                    v                     v                     v    +-----------------+
+          +------------------+  +------------------+  +-----------+  |  struct cgroup  |
+          | mem_cgroup       |  | task_group (cpu) |  | pids_cgrp |  |  (目录树节点)    |
+          |  +------------+  |  |  +------------+  |  |  +-----+  |  |  kn -> kernfs   |
+          |  | css (嵌入) |<-|--|--| css (嵌入) |  |  |  | css |  |  |  subsys[...]    |
+          |  +------------+  |  |  +------------+  |  |  +-----+  |  |  bpf            |
+          +------------------+  +------------------+  +-----------+  +-----------------+
+                  |                                                          ^
+                  +-------------------- css->cgroup -------------------------+
+#+end_src
+
+*** 3. 源码核心片段赏析
+
+**** （1）内核中的“C 语言虚函数表”与嵌入式继承
+在 ~include/linux/cgroup-defs.h~ 中，每个控制器只需把 ~struct cgroup_subsys_state~ 嵌入自己的私有结构体（通过 ~container_of~ 向上转型），并实现一个 ~struct cgroup_subsys~ 回调表：
+
+#+begin_src c
+/* 控制器私有状态示例（以简化版 pids / mem_cgroup 思路示意） */
+struct pids_cgroup {
+    struct cgroup_subsys_state css;   /* 嵌入通用基类，供 container_of 反查 */
+    atomic64_t                 counter;
+    atomic64_t                 limit;
+};
+
+/* 每个控制器向核心框架注册的“虚函数表”（节选关键字段） */
+struct cgroup_subsys {
+    struct cgroup_subsys_state *(*css_alloc)(struct cgroup_subsys_state *parent_css);
+    int  (*css_online)(struct cgroup_subsys_state *css);
+    void (*css_offline)(struct cgroup_subsys_state *css);
+    void (*css_free)(struct cgroup_subsys_state *css);
+
+    int  (*can_attach)(struct cgroup_taskset *tset);
+    void (*attach)(struct cgroup_taskset *tset);
+    int  (*can_fork)(struct task_struct *task, struct css_set *cset);
+    void (*fork)(struct task_struct *task);
+    void (*exit)(struct task_struct *task);
+
+    struct cftype *dfl_cftypes;  /* cgroup v2 暴露到文件系统中的虚拟文件数组 */
+    int            id;
+    const char    *name;
+};
+#+end_src
+
+**** （2）声明式虚拟文件映射（ ~struct cftype~ ）
+我们在 ~/sys/fs/cgroup/~ 里看到的每一个接口文件（如 ~cgroup.procs~ 、 ~pids.max~ 、 ~memory.max~ ），在源码里都不是手动处理底层 VFS，而是通过声明一个 ~struct cftype~ 数组挂给 ~kernfs~ ：
+
+#+begin_src c
+/* 例如在 kernel/cgroup/pids.c 中声明 pids.max 与 pids.current 两个虚拟文件 */
+static struct cftype pids_files[] = {
+    {
+        .name    = "max",
+        .write   = pids_max_write,    /* echo 64 > pids.max 时内核回调此函数 */
+        .seq_show = pids_max_show,    /* cat pids.max 时内核回调此函数 */
+        .flags   = CFTYPE_NOT_ON_ROOT,
+    },
+    {
+        .name    = "current",
+        .read_s64 = pids_current_read,
+        .flags   = CFTYPE_NOT_ON_ROOT,
+    },
+    { } /* 哨兵结束符 */
+};
+#+end_src
+
+**** （3）真实的 Socket 绑定与 eBPF 钩子执行（摘自上游主线内核）
+在 ~kernel/cgroup/cgroup.c~ 中，当进程创建网络套接字时，内核在热路径里直接通过 RCU 读取当前进程的 ~css_set->dfl_cgrp~ 完成绑定；随后在 ~kernel/bpf/cgroup.c~ 中， ~bpf_prog_run_array_cg()~ 遍历该 cgroup 预先合并好的祖先有效 BPF 数组，只要任意钩子返回 ~0~ 就返回 ~-EPERM~ 拒绝连接：
+
+#+begin_src c
+/* kernel/cgroup/cgroup.c：套接字创建时绑定到当前进程的默认 cgroup */
+void cgroup_sk_alloc(struct sock_cgroup_data *skcd)
+{
+    struct cgroup *cgroup;
+
+    rcu_read_lock();
+    if (in_interrupt()) {
+        cgroup = &cgrp_dfl_root.cgrp;
+        cgroup_get(cgroup);
+        goto out;
+    }
+
+    while (true) {
+        struct css_set *cset = task_css_set(current);
+        if (likely(cgroup_tryget(cset->dfl_cgrp))) {
+            cgroup = cset->dfl_cgrp;
+            break;
+        }
+        cpu_relax();
+    }
+out:
+    skcd->cgroup = cgroup;
+    cgroup_bpf_get(cgroup);
+    rcu_read_unlock();
+}
+#+end_src
+
+*** 4. 一次用户态操作在内核中的完整链路
+
+当我们在终端敲下几条看似普通的目录和文件命令时，内核内部正上演精密的协作：
+
+1. ~mkdir /sys/fs/cgroup/demo~ ：VFS 调用 ~kernfs~ -> 触发 ~cgroup_mkdir()~ -> 分配 ~struct cgroup~ 并为已启用控制器依次调用 ~css_alloc()~ / ~css_online()~ -> 根据各控制器的 ~dfl_cftypes~ 自动在目录下生成 ~memory.max~ 、 ~cpu.max~ 等虚拟文件。
+2. ~echo 1234 > cgroup.procs~ ：触发 ~cgroup_procs_write()~ -> 检查权限与约束 -> 调用各控制器 ~can_attach()~ 校验 -> 在哈希表查找或新建目标 ~css_set~ -> RCU 原子替换 ~task->cgroups~ -> 回调 ~attach()~ 完成迁移。
+3. 进程执行 ~fork()~ ：内核在 ~copy_process()~ 中先调用 ~cgroup_can_fork()~ （此时 ~pids~ 控制器若发现计数触顶会直接返回 ~-EAGAIN~ 拦下 Fork 炸弹）-> 若通过，则在 ~cgroup_post_fork()~ 中让子进程继承父进程 ~css_set~ （若指定了 ~CLONE_INTO_CGROUP~ 则直接落入目标 cgroup）。
+
+** 六、 ~systemd~ 和容器怎么调用它的？
+
+理解了内核提供的是一套基于 ~/sys/fs/cgroup~ 的虚拟文件树之后，一个很现实的工程问题立刻浮现： *如果宿主机上同时运行着 ~systemd~ 、Docker、containerd 和 kubelet，大家都在改同一棵 cgroup 树，谁听谁的？*
+
+答案就是 cgroup v2 确立的黄金法则—— *单写者原则（Single-Writer Rule）* ： *每一个 cgroup 节点只能有一个唯一的管理者，不同管理者可以通过“子树委派（Delegation）”分治不同分支，但绝不能互相踩脚。*
+
+*** （一） ~systemd~ 如何调用与管理 cgroup
+
+~systemd~ 是现代 Linux 系统的 PID 1，开机伊始就负责将 cgroup v2 挂载到 ~/sys/fs/cgroup~ ，成为整棵根树的顶层总管：
+
+1. *将内核树映射为三类 Unit 概念* ：
+   - ~.slice~ （切片）：对应 Cgroup 树的 *内部节点（树干与分支）* ，不直接挂载进程，仅用于划分宏观资源池（如 ~system.slice~ 放系统服务、 ~user.slice~ 放用户会话、 ~machine.slice~ 放容器与虚拟机）。
+   - ~.service~ （服务）：对应 *叶子节点* ，封装由 ~systemd~ 亲自拉起并监管的进程树。
+   - ~.scope~ （作用域）：对应 *叶子节点* ，封装由外部程序（例如登录管理器或容器运行时）先派生出来、再通过 D-Bus 交由 ~systemd~ 纳管的运行时进程组（始终是瞬态单元，无磁盘 Unit 文件）。
+2. *把声明式配置翻译为内核虚拟文件写入* ：
+   当你在 ~nginx.service~ 中写下资源与防火墙指令时， ~systemd~ 的核心 C 代码（如 ~src/core/cgroup.c~ ）会自动帮你完成所有底层内核交互：
+   - 逐级向父节点写入 ~cgroup.subtree_control~ 开启所需控制器。
+   - ~CPUQuota=50%~ -> 自动写入对应目录的 ~cpu.max~ 。
+   - ~MemoryMax=512M~ -> 自动写入 ~memory.max~ 。
+   - ~TasksMax=100~ -> 自动写入 ~pids.max~ 。
+   - ~IPAddressDeny=any~ -> 直接调用 ~bpf()~ 系统调用编译并挂载 eBPF 程序到该服务的 cgroup 节点。
+   - 启动服务进程时将其放入 ~cgroup.procs~ ，并持续通过 ~inotify~ 监听 ~cgroup.events~ 的 ~populated~ 字段来判断服务及其所有子孙是否彻底退出。
+3. *通过 ~Delegate=yes~ 向容器或普通用户移交子树控制权* ：
+   当外部容器引擎或无根用户的 ~user@.service~ 需要自行创建子 cgroup 时， ~systemd~ 仅允许在 ~.service~ 或 ~.scope~ （绝不在 ~.slice~ ）上开启 ~Delegate=yes~ 。一旦开启，该目录成为边界点——父级配额仍归 ~systemd~ 管，而目录内部的子树完全移交给对方自由操作， ~systemd~ 承诺绝不插手。
+   
+*** （二）容器（Docker / containerd / Podman / Kubernetes / runc）如何调用 cgroup
+
+在容器技术栈中，用户执行 ~docker run --memory=512m --cpus=0.5~ 或在 Kubernetes Pod YAML 中配置 ~resources.limits~ 后，链路会层层传递：
+
+#+begin_src text
+kubectl / docker run
+        |
+        v
+  kubelet / dockerd / containerd  (生成 OCI Runtime Spec: config.json)
+        |
+        v
+   runc / crun  (OCI 低级容器运行时，真正与 cgroup 交互的执行者)
+        |
+        +-------------------------------+
+        |                               |
+        v                               v
+  [方式 A: cgroupfs 驱动]         [方式 B: systemd 驱动（生产推荐）]
+  直接 mkdir /sys/fs/cgroup/...   通过 D-Bus 调用 systemd StartTransientUnit
+  直接写 memory.max / cpu.max     由 systemd 统一创建 .scope 并下发配额
+        |                               |
+        +---------------+---------------+
+                        v
+        Linux 内核 /sys/fs/cgroup (cgroup v2)
+#+end_src
+
+具体到两种驱动的实现差异如下：
+
+**** 1. ~cgroupfs~ 驱动（直接操作内核虚拟文件系统）
+这是 ~runc~ 的传统默认模式：容器运行时自己充当 cgroup 管理者，直接调用文件 I/O 在 ~/sys/fs/cgroup~ 下创建目录，把 OCI ~config.json~ 中的 ~linux.resources~ 字段写入 ~memory.max~ 、 ~cpu.max~ 、 ~pids.max~ 等文件，再把容器初始进程写入 ~cgroup.procs~ （或在较新内核中用 ~clone3(CLONE_INTO_CGROUP)~ 一步到位）。
+
+- *适用场景* ：宿主机不使用 ~systemd~ （如 Alpine Linux、嵌入式环境），或已经获得明确子树委派的独立目录。
+- *潜在风险* ：若宿主机由 ~systemd~ 作为 PID 1 管理，而容器运行时又绕过它直接用 ~cgroupfs~ 改写同一棵树，就违背了 *单写者原则* ，在系统重载（ ~systemctl daemon-reload~ ）或内存紧张时容易出现配额丢失或资源账目冲突。
+
+**** 2. ~systemd~ 驱动（通过 D-Bus 协同，Kubernetes 与现代发行版强烈推荐）
+当为 ~runc~ / ~containerd~ / ~kubelet~ 启用 ~systemd~ 驱动（如 ~runc --cgroup-manager=systemd~ ）时，容器运行时不再私自去 ~mkdir~ 顶层目录，而是严格尊重 ~systemd~ 的唯一写入权：
+
+1. OCI 规范 ~config.json~ 中的 ~linux.cgroupsPath~ 采用专属的三段式格式 ~[slice]:[prefix]:[name]~ （例如 ~system.slice:docker:<cid>~ 或 Kubernetes 的 ~kubepods-burstable-pod<uid>.slice:cri-containerd:<cid>~ ）：
+   #+begin_src json
+   {
+     "linux": {
+       "cgroupsPath": "system.slice:runc:my-demo-container",
+       "resources": {
+         "memory": { "limit": 536870912 },
+         "cpu": { "quota": 50000, "period": 100000 },
+         "pids": { "limit": 128 }
+       }
+     }
+   }
+   #+end_src
+2. ~runc~ 通过 *D-Bus* 向 ~systemd~ 发送 ~StartTransientUnit~ 请求，动态创建一个瞬态 ~.scope~ 单元（例如 ~runc-my-demo-container.scope~ ），同时附带 ~Slice=system.slice~ 、 ~Delegate=true~ 以及翻译后的 ~MemoryMax~ 、 ~CPUQuotaPerSecUSec~ 、 ~TasksMax~ 等属性。
+3. ~systemd~ 收到请求后，统一在 ~/sys/fs/cgroup/system.slice/runc-my-demo-container.scope/~ 下建好目录、写好内核限制文件，并将容器的 ~init~ 进程纳入监管。
+4. *无根容器（Rootless Podman / Rootless Docker / Rootless runc）* 同样受益于这套机制：管理员只需给 ~user@.service~ 配置 ~Delegate=cpu cpuset io memory pids~ ，普通用户的容器运行时便可通过用户态 D-Bus 在 ~user.slice~ 下申请瞬态 Scope，全程无需 ~root~ 权限即可享受完整的 cgroup v2 资源隔离。
+
+**** 3. 实战视角：Kubernetes 节点上的真实 Cgroup 层级树
+把上面所有知识串起来，登录任意一台运行 cgroup v2 + ~systemd~ 驱动的 Kubernetes 节点，执行 ~systemd-cgls~ 看到的正是这样一棵井然有序的参天大树：
+
+#+begin_src text
+/sys/fs/cgroup/
+├── init.scope                                   # PID 1 (systemd 自身)
+├── system.slice/                                # 宿主机系统服务（kubelet、containerd、sshd）
+│   ├── containerd.service/
+│   └── kubelet.service/
+├── user.slice/                                  # 普通用户 SSH/桌面会话及 Rootless 容器
+└── kubepods.slice/                              # Kubernetes 所有 Pod 的总资源池（Guaranteed Pod 直接落在此层下）
+    ├── kubepods-burstable.slice/                # Burstable QoS 级别 Pod 分支
+    │   └── kubepods-burstable-pod<uid>.slice/   # 单个 Pod 的资源边界
+    │       ├── cri-containerd-<cid1>.scope/     # Pod 内业务容器 1（runc 通过 D-Bus 创建）
+    │       └── cri-containerd-<cid2>.scope/     # Pod 内 Sidecar 容器 2
+    └── kubepods-besteffort.slice/               # BestEffort QoS 级别 Pod 分支（最低优先级，最先承受压力）
+#+end_src
+
+看到这里你就会发现：Kubernetes 里听起来很抽象的 *QoS 分级（Guaranteed / Burstable / BestEffort）* 、容器的 ~requests / limits~ 、 ~systemd~ 的 ~Slice / Service / Scope~ ，最终全部落回到了 Linux 内核 ~/sys/fs/cgroup/~ 里一个个朴素而优雅的目录与虚拟文件之上。
