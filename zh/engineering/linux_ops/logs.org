@@ -1,0 +1,260 @@
+#+title: Linux logs for enterphrise application
+#+author: Hongbin Qu
+#+date: <2026-12-15 Tue>
+#+hugo_section: zh-cn/engineering/linux_ops
+#+hugo_tags: "linux_ops" "systemd" "journald" "logging"
+#+hugo_categories: "工程实践"
+#+hugo_custom_front_matter: :logs ""
+#+hugo_custom_front_matter: :logs_descripe ""
+
+
+* 企业级 Linux 应用日志管理：基于 ~systemd-journald~ 实践
+
+#+begin_tip
+本文聚焦工程运维侧的 ~systemd~ *日志管理与排障实践* ；关于 ~systemd~ 的诞生背景、全量特性、内核源码及与 ~cgroup~ / ~Namespace~ 的协同原理，请参阅 [[file:../../linux_coffee/systemd.org][systemd 全景深潜]] 。
+#+end_tip
+
+** 一、 ~systemd-journald~ 日志采集架构
+
+在现代企业 Linux 服务器上， ~systemd-journald~ 是日志体系的统一入口，它自动接管四类日志来源并以 *带索引的二进制结构化格式* 落盘或缓存：
+
+#+begin_src text
+  内核日志 (/dev/kmsg) ─────────┐
+  早期 initrd / 启动阶段日志 ───┼──► systemd-journald ──► 二进制 Journal 文件
+  传统 syslog (/dev/log) ───────┤     (自动附加元数据:       (/run/log/journal 或
+  所有服务 stdout / stderr ─────┘      _PID/_UID/_SYSTEMD_UNIT)  /var/log/journal)
+                                            │
+                       ┌────────────────────┴────────────────────┐
+                       ▼                                         ▼
+                journalctl 检索与导出                企业级集中收集链路
+              (排障 / JSON / FSS 校验)           (rsyslog / Fluent Bit / Vector / Promtail)
+#+end_src
+
+相比传统纯文本日志文件， ~systemd-journald~ 在企业生产环境的核心优势在于：
+- *应用零改造接入* ：业务进程只需按十二要素（12-Factor）原则把日志打到标准输出（ ~stdout~ ）与标准错误（ ~stderr~ ），无需自己实现文件切割和锁竞争。
+- *天然携带可信元数据* ：每条日志都由内核与 ~journald~ 自动注入无法伪造的字段（如 ~_SYSTEMD_UNIT~ 、 ~_PID~ 、 ~_UID~ 、 ~_EXE~ 、 ~_BOOT_ID~ 、 ~_HOSTNAME~ ），排障时不再靠肉眼 ~grep~ 猜归属。
+- *跨重启全生命周期覆盖* ：开启持久化后，连内核 Panic 前一刻和早期启动失败的日志都能完整回溯。
+
+** 二、 ~journalctl~ 高频排障与检索实战
+
+*** 1. 按服务单元、进程与时间窗口精确过滤
+
+#+begin_src bash
+# 查看单个服务的全部日志（-e 直接跳到末尾）
+journalctl -u nginx.service -e
+
+# 实时滚动追踪日志（类似 tail -f），并只先展示最近 100 行
+journalctl -u myapp.service -n 100 -f
+
+# 同时联合查看多个关联服务的交错时间线（排查跨服务联调极好用）
+journalctl -u nginx.service -u myapp.service -u postgresql.service --since "10 minutes ago"
+
+# 按精确绝对时间区间排查故障现场
+journalctl -u myapp.service --since "2026-12-15 09:00:00" --until "2026-12-15 09:30:00"
+
+# 按进程 PID 或用户 UID 过滤
+journalctl _PID=2345
+journalctl _UID=1001 --since today
+#+end_src
+
+*** 2. 按启动周期（Boot）回溯服务器重启前日志
+
+#+begin_src bash
+# 列出历史所有开机记录及其 Boot ID 与起止时间
+journalctl --list-boots
+
+# 查看当前这一次开机的日志
+journalctl -b
+
+# 查看上一次开机（例如异常宕机或内核重启前）的错误与严重日志
+journalctl -b -1 -p err
+
+# 仅查看内核日志（等价于带精确时间戳的 dmesg）
+journalctl -k -b -1
+#+end_src
+
+*** 3. 按日志优先级（Priority）快速定位告警
+
+~journald~ 沿用标准 Syslog 8 级严重程度（指定某级别时默认包含该级别及更严重的所有日志）：
+
+| 数值 | 名称 | 常见含义 |
+|------+------+----------|
+| =0= | ~emerg~ | 系统不可用（紧急灾难） |
+| =1= | ~alert~ | 必须立即人工干预 |
+| =2= | ~crit~ | 严重故障（如硬件或文件系统错误） |
+| =3= | ~err~ | 一般错误（线上排障最常用基线） |
+| =4= | ~warning~ | 警告信息 |
+| =5= | ~notice~ | 正常但值得关注的事件 |
+| =6= | ~info~ | 常规运行信息 |
+| =7= | ~debug~ | 调试级详细输出 |
+
+#+begin_src bash
+# 查看整机最近 1 小时内所有 error 及以上级别日志
+journalctl --since "1 hour ago" -p err
+
+# 仅查看 warning 到 err 区间内的日志
+journalctl -u myapp.service -p err..warning
+#+end_src
+
+*** 4. 关键字正则搜索、结构化字段与多格式导出
+
+#+begin_src bash
+# 使用 PCRE 正则表达式搜索日志正文（忽略大小写加 --case-sensitive=false）
+journalctl -u myapp.service -g "timeout|connection refused" --since "2 hours ago"
+
+# 以完整元数据格式查看单条日志，便于确认可用于过滤的所有结构化字段名
+journalctl -u myapp.service -n 1 -o verbose
+
+# 按自定义结构化字段精准检索（例如按应用可执行路径或业务标签）
+journalctl _EXE=/opt/myapp/server ENV=prod
+
+# 输出纯正文（不带时间与主机名前缀，方便管道传给 jq / awk 处理）
+journalctl -u myapp.service -o cat --since today
+
+# 以带 ISO-8601 精确时间戳或 JSON 格式导出给外部审计与分析工具
+journalctl -u myapp.service -o short-iso --since "1 hour ago"
+journalctl -u myapp.service -o json-pretty -n 20 > incident-sample.json
+#+end_src
+
+** 三、企业级持久化、容量配额与日志轮转配置
+
+*** 1. 开启持久化存储（避免重启后日志清空）
+
+默认情况下若 ~/var/log/journal~ 目录不存在， ~journald~ 只会把日志存放在内存临时目录 ~/run/log/journal~ 中，机器一重启历史日志就会全部消失。生产环境推荐通过 Drop-in 配置目录 ~/etc/systemd/journald.conf.d/~ 声明持久化与容量策略（不直接改原文件，升级不冲突）：
+
+#+begin_src ini
+# /etc/systemd/journald.conf.d/10-enterprise.conf
+[Journal]
+# 强制持久化写入 /var/log/journal
+Storage=persistent
+# 开启压缩（默认 zstd / lz4）与前向安全密封校验
+Compress=yes
+Seal=yes
+
+# 磁盘容量与保留策略（防止日志打满根分区）
+SystemMaxUse=4G
+SystemKeepFree=10G
+SystemMaxFileSize=256M
+SystemMaxFiles=50
+MaxFileSec=1day
+MaxRetentionSec=30day
+
+# 防止异常死循环服务打爆日志通道的限流保护（每 30 秒最多 20000 条）
+RateLimitIntervalSec=30s
+RateLimitBurst=20000
+#+end_src
+
+应用配置并验证最终生效参数：
+
+#+begin_src bash
+mkdir -p /var/log/journal
+systemd-tmpfiles --create --prefix /var/log/journal
+systemctl restart systemd-journald
+
+# 核对合并所有 Drop-in 后的完整生效配置
+systemd-analyze cat-config systemd/journald.conf
+#+end_src
+
+*** 2. 日常容量巡检、手动归档与紧急清理
+
+#+begin_src bash
+# 查看当前日志占用的磁盘空间
+journalctl --disk-usage
+
+# 主动触发一次日志轮转（将当前活跃文件封存归档，便于随后清理）
+journalctl --rotate
+
+# 按总大小、保留时间或最大文件数紧急回收历史归档日志
+journalctl --vacuum-size=2G
+journalctl --vacuum-time=14d
+journalctl --vacuum-files=20
+#+end_src
+
+** 四、在 ~.service~ Unit 中精细化控制企业应用日志
+
+对于生产核心业务，建议直接在对应的 ~.service~ 文件中声明日志标识、限流豁免、自定义元数据字段，甚至为超高吞吐服务分配 *独立日志命名空间（ ~LogNamespace=~ ）* ，避免它把宿主机其他关键服务的日志冲出磁盘配额。
+
+#+begin_src ini
+# /etc/systemd/system/payment-api.service
+[Unit]
+Description=Enterprise Payment API
+After=network-online.target
+
+[Service]
+ExecStart=/opt/payment/server
+StandardOutput=journal
+StandardError=journal
+# 自定义日志标识（journalctl -t payment-api 可直接检索）
+SyslogIdentifier=payment-api
+
+# 为该服务自动附带业务维度结构化字段（便于检索与采集 Agent 直接消费）
+LogExtraFields=APP=payment ENV=prod TEAM=core-fin
+
+# 单独调大或关闭核心服务的日志限流（设为 0 表示不限流，防止关键报错被丢弃）
+LogRateLimitIntervalSec=10s
+LogRateLimitBurst=50000
+
+# 可选：为高并发应用分配独立日志命名空间（彻底隔离存储与配额）
+LogNamespace=payment
+#+end_src
+
+当配置了 ~LogNamespace=payment~ 后， ~systemd~ 会自动拉起专属实例 ~systemd-journald@payment.service~ ，并读取独立配置文件 ~/etc/systemd/journald@payment.conf~ ：
+
+#+begin_src ini
+# /etc/systemd/journald@payment.conf
+[Journal]
+Storage=persistent
+SystemMaxUse=10G
+MaxRetentionSec=90day
+#+end_src
+
+#+begin_src bash
+# 查询指定日志命名空间下的应用日志
+journalctl --namespace=payment -u payment-api.service -f
+#+end_src
+
+** 五、企业合规审计与集中日志收集实践
+
+*** 1. 防篡改审计：前向安全密封（FSS — Forward Secure Sealing）
+
+针对金融、政务等合规审计场景，开启 FSS 后 ~journald~ 会按周期用单向演化密钥为日志打上加密封印；即使攻击者事后拿到 ~root~ 权限篡改历史日志，校验时也会立刻暴露：
+
+#+begin_src bash
+# 1. 初始化生成密封密钥与离线验证密钥（务必将输出的 Verification Key 异地妥善保管！）
+journalctl --setup-keys
+
+# 2. 使用离线保存的验证密钥校验本地日志文件完整性
+journalctl --verify --verify-key=<你的离线Verification-Key>
+#+end_src
+
+*** 2. 对接企业集中式日志平台（ELK / Loki / ClickHouse）
+
+生产集群通常不会逐台 SSH 登录查日志，而是通过以下两种主流姿势将 ~journald~ 汇聚到中心平台：
+
+- *方案一：轻量日志 Agent 直读 Journal 二进制流（最推荐）*
+  使用 *Fluent Bit* （ ~systemd~ 输入插件）、 *Vector* （ ~journald~ source）或 *Grafana Alloy / Promtail* （ ~journal~ 块）直接通过 ~libsystemd~ 读取二进制日志并维护读取游标（Cursor），可完整保留 ~_SYSTEMD_UNIT~ 、 ~PRIORITY~ 以及 ~LogExtraFields=~ 业务字段，且无需重复落盘一份纯文本日志。
+  #+begin_src ini
+  # Fluent Bit 直采指定 systemd 服务日志的极简示例
+  [INPUT]
+      Name            systemd
+      Tag             host.app
+      Systemd_Filter  _SYSTEMD_UNIT=payment-api.service
+      Read_From_Tail  On
+  #+end_src
+- *方案二：使用原生 ~systemd-journal-upload~ / ~systemd-journal-remote~ 推送*
+  在纯 ~systemd~ 环境下，可通过 HTTPS + 双向 TLS 证书将多台业务节点的日志实时汇聚到中心日志服务器的 ~/var/log/journal/remote/~ ，中心节点可直接用 ~journalctl -D /var/log/journal/remote/~ 统一查询。
+
+** 六、生产常见踩坑与排查清单
+
+1. *服务器重启后 ~journalctl -b -1~ 查不到任何记录*
+   - *原因* ： ~/var/log/journal~ 未创建或 ~Storage=volatile~ ，日志全写在内存盘 ~/run/log/journal~ 里。
+   - *解法* ：配置 ~Storage=persistent~ 并创建 ~/var/log/journal~ 目录后重启 ~systemd-journald~ 。
+2. *高峰期发现日志里出现* ~Suppressed N messages from xxx.service~
+   - *原因* ：触发了 ~journald~ 默认速率限制（如 30 秒内超过 10000 条），超限日志被丢弃。
+   - *解法* ：排查应用是否陷入刷屏循环；若确属正常高吞吐业务，在对应 Unit 中调大 ~LogRateLimitBurst=~ 或改用 ~LogNamespace=~ 独立配额。
+3. *普通运维账号运行 ~journalctl~ 看不到系统服务日志*
+   - *原因* ：非 ~root~ 用户默认只能看到自己的用户日志。
+   - *解法* ：遵循最小权限原则，将只读运维账号加入 ~systemd-journal~ 用户组（ ~usermod -aG systemd-journal ops-ro~ ），即可在不给 ~sudo~ 的前提下安全查阅全机日志。
+4. *应用写了日志但 ~journalctl -f~ 迟迟刷不出来（缓冲延迟）*
+   - *原因* ：Python / C / Java 等程序检测到 ~stdout~ 不是交互式 TTY 时会启用全缓冲（Full Buffering），攒满缓冲区才输出。
+   - *解法* ：在 ~.service~ 的 ~Environment=~ 中显式关闭缓冲（如 Python 设置 ~Environment=PYTHONUNBUFFERED=1~ ），或在代码中主动 ~flush~ 。
